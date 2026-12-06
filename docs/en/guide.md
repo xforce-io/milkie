@@ -615,6 +615,18 @@ console.log(t1.resolvedManifest.skills, t2.resolvedManifest.skills)
 
 ## 9. API Reference
 
+### `AgentRunExecutor`
+
+```typescript
+import { AgentRunExecutor } from '@freemanxu/milkie'
+```
+
+`AgentRunExecutor` is the low-level engine for a single Agent Loop. Use
+`Milkie` for session-level calls. `AgentRuntime` remains available from the
+package root and `@freemanxu/milkie/dist/runtime/AgentRuntime`; it is the same
+constructor and TypeScript instance type, so existing consumers need not migrate.
+See [Native Runtime responsibilities](../../ARCHITECTURE.md#agent-runtime).
+
 ### `new Milkie(options?)`
 
 | Option | Type | Default | Description |

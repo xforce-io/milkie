@@ -623,6 +623,17 @@ Trajectory 回答「**发生了什么**」——它跑了哪些工具、输出�
 
 ## 9. API 参考
 
+### `AgentRunExecutor`
+
+```typescript
+import { AgentRunExecutor } from '@freemanxu/milkie'
+```
+
+`AgentRunExecutor` 是单次 Agent Loop 的底层执行引擎。会话级调用仍使用
+`Milkie`。包根及 `@freemanxu/milkie/dist/runtime/AgentRuntime` 仍提供
+`AgentRuntime`，它和新名称是同一个构造器和 TypeScript 实例类型，旧集成无需迁移。
+参见[原生 Runtime 职责](../../ARCHITECTURE.md#agent-runtime)。
+
 ### `new Milkie(options?)`
 
 | 选项 | 类型 | 默认值 | 说明 |

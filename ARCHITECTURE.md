@@ -528,7 +528,18 @@ design-doc concern; see `docs/superpowers/specs/2026-05-24-cli-surface-design.md
 
 ### Agent Runtime
 
-**Definition.** Agent Runtime is the execution engine that puts
+**Native Runtime** is the subsystem that coordinates session requests and
+runs agents. The `Milkie` facade admits an `invoke` request by resolving its
+registered agent and preparing the session, including restoring a prior
+checkpoint if present. It also handles session-level queries and interrupt
+requests; those entry points do not create an execution engine.
+
+**`AgentRunExecutor`** is the engine for one run, not the session coordinator.
+It runs the Agent Loop and, when checkpointing is enabled and applicable,
+publishes the `agent.checkpoint` event and updates the session's latest-run
+pointer. See the [SDK reference](docs/en/guide.md#agentrunexecutor) for imports.
+
+**Target model.** The engine puts
 **LLM-driven autonomy inside FSM structure**: each agent is a finite
 state machine where the LLM reasons, picks tools, and decides
 transitions. Intent-routed dialog, ReAct, multi-state workflows, and

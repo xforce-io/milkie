@@ -30,7 +30,7 @@ import { MemoryStore } from '../store/MemoryStore.js'
 import { InMemoryRecorder } from '../trajectory/InMemoryRecorder.js'
 import { TrajectoryStore } from '../trajectory/TrajectoryStore.js'
 import { createGateway } from '../gateway/GatewayFactory.js'
-import { AgentRuntime, type ContextBudgetReplayDecision, type MakeChildPort } from './AgentRuntime.js'
+import { AgentRunExecutor, type ContextBudgetReplayDecision, type MakeChildPort } from './AgentRuntime.js'
 import type { ContextBudgetReport } from '../context/budget.js'
 import type { ContextBudgetErrorEnvelope } from '../types/model.js'
 import { readCheckpointLifecycle } from './checkpointSchema.js'
@@ -466,7 +466,7 @@ export class Milkie {
     // visible on the next invoke, matching #83's isolation semantics.
     const externalProjections = await this.listContextProjections(contextId)
 
-    const runtime = new AgentRuntime({
+    const runtime = new AgentRunExecutor({
       config: runtimeConfig,
       goal:            request.goal,
       input:           request.input,
@@ -579,7 +579,7 @@ export class Milkie {
     const causalCursor = new CausalCursor()
 
     const ioPort = this.wrapIOPort(gateway, agentRunId, causalCursor, this.trustedProviderFamily(config))
-    const runtime = new AgentRuntime({
+    const runtime = new AgentRunExecutor({
       config: runtimeConfig,
       goal,
       input,
@@ -728,7 +728,7 @@ export class Milkie {
     const recorder = new InMemoryRecorder(undefined, config.agentId)
 
     // Capture any ReplayDivergenceError thrown by the ioPort so we can
-    // re-throw it after AgentRuntime.run() returns (run() swallows all
+    // re-throw it after AgentRunExecutor.run() returns (run() swallows all
     // errors into status:'error' results).
     let divergenceError: ReplayDivergenceError | undefined
 
@@ -777,7 +777,7 @@ export class Milkie {
     }
 
     const replayRuntimeConfig = { ...config, model: this.resolveModel(config) }
-    const runtime = new AgentRuntime({
+    const runtime = new AgentRunExecutor({
       config: replayRuntimeConfig,
       goal:            snapshot.goal,
       input:           snapshot.input,
