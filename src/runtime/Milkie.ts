@@ -444,8 +444,10 @@ export class Milkie {
     opts?: Pick<AgentInvokeRequest, 'onModelEvent' | 'control'> & RunObserver,
   ): Promise<AgentResult> {
     const alias = /^context:(.+):checkpoint(?::latest)?$/.exec(checkpointId)
-    if (alias) return this.resumeContext(alias[1]!, { ...opts, agentId, goal, input })
-    const checkpoint = await this.resolveCheckpoint(checkpointId)
+    // The old run-key form is more specific than a context alias.
+    const legacyRunId = checkpointId.match(alias ? /:run:([^:]+):checkpoint(?::latest)?$/ : /:run:([^:]+):checkpoint(?:$|:)/)?.[1]
+    if (alias && !legacyRunId) return this.resumeContext(alias[1]!, { ...opts, agentId, goal, input })
+    const checkpoint = await this.resolveCheckpoint(checkpointId, legacyRunId)
     if (!checkpoint) throw sessionError('CHECKPOINT_NOT_FOUND', `Checkpoint not found: "${checkpointId}"`)
     return this.executeSession(checkpoint.meta.contextId ?? uuid(), { ...opts, agentId, goal, input }, opts, { id: checkpointId, checkpoint })
   }
@@ -699,7 +701,7 @@ export class Milkie {
    * checkpointId key. Context aliases are handled by admission; exact IDs do
    * not consult the latest pointer. Retain the old run and blob key formats.
    */
-  private async resolveCheckpoint(checkpointId: string): Promise<AgentCheckpoint | null> {
+  private async resolveCheckpoint(checkpointId: string, legacyRunId?: string): Promise<AgentCheckpoint | null> {
     if (checkpointId.startsWith('checkpoint:v1:')) {
       const match = /^checkpoint:v1:([^:]+):([^:]+)$/.exec(checkpointId)
       if (!match || !this.eventStore) return null
@@ -708,13 +710,10 @@ export class Milkie {
       if (!runId || runId.includes('/') || runId.includes('\\') || runId.includes('\0') || runId === '.' || runId === '..') return null
       return checkpointFromEvents(await this.eventStore.readByRunId(runId), checkpointId)
     }
-    if (this.eventStore) {
-      const runId = checkpointId.match(/:run:([^:]+):checkpoint(?:$|:)/)?.[1]
-      if (runId) {
-        if (/[/\\\0]/.test(runId) || runId === '.' || runId === '..') return null
-        const cp = checkpointFromEvents(await this.eventStore.readByRunId(runId))
-        if (cp) return cp
-      }
+    if (legacyRunId && this.eventStore) {
+      if (/[/\\\0]/.test(legacyRunId) || legacyRunId === '.' || legacyRunId === '..') return null
+      const cp = checkpointFromEvents(await this.eventStore.readByRunId(legacyRunId))
+      if (cp) return cp
     }
     return (await this.stateStore.get(checkpointId) as AgentCheckpoint | null) ?? null
   }

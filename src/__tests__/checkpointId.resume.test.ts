@@ -57,6 +57,15 @@ test('returned ID selects its exact snapshot even after later snapshots in the s
   await expect(resume(milkie, first.checkpointId! + '-missing')).rejects.toMatchObject({ code: 'CHECKPOINT_NOT_FOUND' })
 })
 
+test('legacy run key resumes that run rather than the session latest', async () => {
+  const { milkie, observed } = build(new MemoryStore(), new MemoryEventStore())
+  const first = await invoke(milkie)
+  await invoke(milkie)
+  const result = await resume(milkie, `context:session:run:${first.agentRunId}:checkpoint`)
+  expect(result.contextId).toBe('session')
+  expect(observed).toEqual([0, 1, 1])
+})
+
 test('durable snapshot ID survives SQLite/JSONL instance reconstruction and needs no state index', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milkie-checkpoint-'))
   let state: SQLiteStore | undefined
