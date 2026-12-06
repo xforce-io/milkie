@@ -84,7 +84,10 @@ import {
   PORTABLE_SESSION_SCHEMA_VERSION,
   collectRunTree,
 } from './PortableSession.js'
+import { SessionImportConflictError } from './SessionCoordinator.js'
 import { getLogger, type ServiceLogger } from '../logging/logger.js'
+
+export { SessionImportConflictError } from './SessionCoordinator.js'
 
 /**
  * #137: read-only run-state of a context, projected from its latest checkpoint.
@@ -100,16 +103,6 @@ export interface ContextRunState {
   resumable:         boolean
   currentState:      string | null
   interruptSignaled: boolean
-}
-
-/** A conditional session import lost to a newer completed turn. */
-export class SessionImportConflictError extends Error {
-  constructor(contextId: string, expectedLatestRunId: string) {
-    super(
-      `Session ${contextId} advanced after export; expected latest run ${expectedLatestRunId}`,
-    )
-    this.name = 'SessionImportConflictError'
-  }
 }
 
 export interface MilkieOptions {

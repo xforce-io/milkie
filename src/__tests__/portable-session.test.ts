@@ -7,6 +7,7 @@ import { Milkie } from '../runtime/Milkie'
 import { MemoryStore } from '../store/MemoryStore'
 import { MemoryEventStore } from '../trace/MemoryEventStore'
 import { checkpointFromEvents } from '../trace/diagnostics/checkpointFromEvents'
+import { preparePortableSession, projectPortableRunTree } from '../runtime/PortableSession'
 import type { IModelGateway, ModelRequest, ModelResponse } from '../types/model'
 import type { AgentConfig } from '../types/agent'
 import type { ToolDefinition } from '../types/tool'
@@ -59,6 +60,31 @@ const recorderAgent: AgentConfig = {
 }
 
 describe('#84 portable session export', () => {
+  it('projects the published root checkpoint for v1 while restoring the hidden tail in original order', async () => {
+    const eventStore = new MemoryEventStore()
+    const milkie = new Milkie({ stateStore: new MemoryStore(), eventStore, gateway: endTurnGateway() })
+    milkie.registerAgent(recorderAgent)
+    const result = await milkie.invoke({ agentId: 'recorder', contextId: 'project', goal: 'test', input: 'test' })
+    const session = await milkie.exportSession('project')
+    const a = session.events.find(event => event.type === 'agent.checkpoint')!
+    const checkpointA = checkpointFromEvents([a])!
+    const b = { ...a, id: 'only-appended', payload: { checkpoint: { ...checkpointA, checkpointId: 'b' } } }
+    const after = { ...a, id: 'after-snapshot', type: 'clock.read' as const, payload: { value: 1 } }
+    const raw = [...session.events, b, after]
+    const projection = projectPortableRunTree(raw, { runId: result.agentRunId, checkpointId: result.checkpointId! })
+    expect(projection.events).toEqual([...session.events, after])
+    expect(projection.rootCheckpointTail).toEqual([{ position: raw.length - 2, event: b }])
+    const bundle = {
+      ...session, manifest: { ...session.manifest, latestCheckpointId: projection.latestCheckpointId },
+      events: projection.events, rootCheckpointTail: projection.rootCheckpointTail,
+    }
+    expect(preparePortableSession(bundle)).toMatchObject({
+      reference: { runId: result.agentRunId, checkpointId: result.checkpointId }, events: raw,
+    })
+    expect(preparePortableSession({ ...session, events: raw }).reference).toEqual({ runId: result.agentRunId, checkpointId: 'b' })
+    expect(() => preparePortableSession({ ...bundle, manifest: { ...bundle.manifest, latestCheckpointId: 'b' } })).toThrow(/disagrees/)
+  })
+
   it('exports a versioned payload with the run-tree events and context vars', async () => {
     const stateStore = new MemoryStore()
     const eventStore = new MemoryEventStore()
