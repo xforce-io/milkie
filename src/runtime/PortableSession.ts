@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { Event, AgentSpawnedPayload, AgentRunStartedPayload } from '../trace/types.js'
 import type { IEventStore } from '../trace/EventStore.js'
 import type { JSONValue } from '../types/common.js'
@@ -98,7 +99,7 @@ export function preparePortableSession(input: PortableSession): {
     || (session.rootCheckpointTail !== undefined && !Array.isArray(session.rootCheckpointTail))) {
     invalid('Invalid portable session manifest, events or variables')
   }
-  const seen = new Set<string>()
+  const seen = new Map<string, Event>()
   function validateEvent(event: Event) {
     if (typeof event?.runId !== 'string' || !event.runId || /[/\\\0]/.test(event.runId) || event.runId === '.' || event.runId === '..'
       || typeof event.id !== 'string' || !event.id || typeof event.type !== 'string'
@@ -106,8 +107,11 @@ export function preparePortableSession(input: PortableSession): {
       invalid('Invalid portable session event')
     }
     const key = JSON.stringify([event.runId, event.id])
-    if (seen.has(key)) invalid('Duplicate portable session event ID')
-    seen.add(key)
+    // An original v1 consumer could preserve identical duplicates after a
+    // repeated import. They denote the same event, not multiple identities.
+    const existing = seen.get(key)
+    if (existing && !isDeepStrictEqual(existing, event)) invalid('Conflicting portable session event ID')
+    seen.set(key, event)
   }
   for (const event of session.events) validateEvent(event)
   const published = lastCheckpointIndex(session.events, latestRunId, () => true)

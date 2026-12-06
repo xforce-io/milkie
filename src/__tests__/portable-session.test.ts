@@ -83,6 +83,10 @@ describe('#84 portable session export', () => {
     })
     expect(preparePortableSession({ ...session, events: raw }).reference).toEqual({ runId: result.agentRunId, checkpointId: 'b' })
     expect(() => preparePortableSession({ ...bundle, manifest: { ...bundle.manifest, latestCheckpointId: 'b' } })).toThrow(/disagrees/)
+    // A repeated import in the original SDK could duplicate an entire run.
+    expect(preparePortableSession({ ...session, events: [...raw, ...session.events] }).reference)
+      .toEqual({ runId: result.agentRunId, checkpointId: result.checkpointId })
+    expect(() => preparePortableSession({ ...session, events: [...raw, { ...b, payload: a.payload }] })).toThrow(/Conflicting/)
   })
 
   it('exports a versioned payload with the run-tree events and context vars', async () => {
