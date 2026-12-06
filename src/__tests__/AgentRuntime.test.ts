@@ -294,6 +294,7 @@ describe('AgentRuntime', () => {
     it('saves interrupted checkpoints as paused with a resume state', async () => {
       const stateStore = new MemoryStore()
       const eventStore = new MemoryEventStore()
+      const gateway = new SequentialGateway([textResponse('late response')])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test interrupt',
@@ -302,10 +303,13 @@ describe('AgentRuntime', () => {
         stateStore,
         eventStore,
         recorder:   new InMemoryRecorder('trace-interrupt', 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('should not be called')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
 
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
 
       expect(result.status).toBe('interrupted')
@@ -1022,14 +1026,18 @@ describe('#148 run_command output is citable end-to-end', () => {
     })
 
     it('exposes lifecycle "interrupted" when interrupted before completing', async () => {
+      const gateway = new SequentialGateway([])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test', input: 'hi',
         stateStore: new MemoryStore(),
         recorder:   new InMemoryRecorder(undefined, 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('nope')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
       expect(result.status).toBe('interrupted')
       expect(runtime.lifecycleState).toBe('interrupted')
@@ -1050,15 +1058,19 @@ describe('#148 run_command output is citable end-to-end', () => {
 
     it('persists lifecycle "interrupted" into the checkpoint for resume', async () => {
       const eventStore = new MemoryEventStore()
+      const gateway = new SequentialGateway([])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test', input: 'hi', contextId: 'ctx-lc',
         stateStore: new MemoryStore(),
         eventStore,
         recorder:   new InMemoryRecorder('trace-lc', 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('nope')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
       expect(result.status).toBe('interrupted')
 

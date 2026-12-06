@@ -5,7 +5,7 @@ import { MemoryEventStore } from '../trace/MemoryEventStore'
 import { BroadcastingEventStore } from '../trace/BroadcastingEventStore'
 import { createServeServer } from '../cli/serve'
 import type { AgentConfig } from '../types/agent'
-import type { AgentInvokeRequest, AgentResult, StopReason } from '../types/common'
+import type { AgentResult, StopReason } from '../types/common'
 import type { ChildAgentRecord } from '../types/store'
 import type { IModelGateway, ModelRequest, ModelResponse, ModelEvent } from '../types/model'
 import { IOControlError } from '../types/model'
@@ -18,8 +18,8 @@ function expectFields(actual: unknown, result: AgentResult) {
 }
 class CapturingMilkie extends Milkie {
   lastResult?: AgentResult
-  override async invoke(request: AgentInvokeRequest) { return this.lastResult = await super.invoke(request) }
-  override async resume(...args: Parameters<Milkie['resume']>) { return this.lastResult = await super.resume(...args) }
+  override async invoke(...args: Parameters<Milkie['invoke']>) { return this.lastResult = await super.invoke(...args) }
+  override async resumeContext(...args: Parameters<Milkie['resumeContext']>) { return this.lastResult = await super.resumeContext(...args) }
 }
 function setup(reason: StopReason, withChild = false) {
   let mode = reason

@@ -48,10 +48,12 @@ test('returned ID selects its exact snapshot even after later snapshots in the s
   cp.checkpointId = cp.checkpointId.replace(/[^:]+$/, 'later')
   cp.context.workingMemory = { data: { count: 99 }, log: [] }
   await events.append({ ...cpEvent, id: 'later-event', payload: { checkpoint: cp } })
-  await invoke(milkie) // latest context now points to a different run, with count=100
+  await invoke(milkie) // ordinary continuation must use published A, not appended B
   const result = await resume(milkie, first.checkpointId!)
   expect(result.stopReason).toBe('budget_exhausted')
-  expect(observed).toEqual([0, 99, 1])
+  expect(observed).toEqual([0, 1, 1])
+  await resume(milkie, cp.checkpointId)
+  expect(observed.at(-1)).toBe(99)
   await expect(resume(milkie, first.checkpointId! + '-missing')).rejects.toMatchObject({ code: 'CHECKPOINT_NOT_FOUND' })
 })
 
@@ -67,6 +69,8 @@ test('durable snapshot ID survives SQLite/JSONL instance reconstruction and need
     await resume(rebuilt.milkie, first.checkpointId!)
     expect(rebuilt.observed).toEqual([1])
     const withoutIndex = build(new MemoryStore(), new JsonlEventStore(path.join(dir, 'runs')))
+    await expect(resume(withoutIndex.milkie, first.checkpointId!)).rejects.toMatchObject({ code: 'SESSION_MIGRATION_REQUIRED' })
+    await withoutIndex.milkie.migrateSessions({ confirmedStopped: true })
     await resume(withoutIndex.milkie, first.checkpointId!)
     expect(withoutIndex.observed).toEqual([1])
   } finally { state?.close(); fs.rmSync(dir, { recursive: true, force: true }) }

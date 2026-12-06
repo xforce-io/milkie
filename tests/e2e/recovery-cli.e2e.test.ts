@@ -20,11 +20,22 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milkie-recovery-cli-'))
   let mode: 'loop' | 'text' = 'loop'
   let requests = 0
+  let nextModel: (() => Promise<void>) | undefined
+  function holdNextModel() {
+    let entered!: () => void, release!: () => void
+    const ready = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    nextModel = async () => { entered(); await gate }
+    return { ready, release }
+  }
   const model = http.createServer((req, res) => {
     let body = ''
     req.on('data', chunk => { body += chunk })
-    req.on('end', () => {
+    req.on('end', async () => {
       requests++
+      const hold = nextModel
+      nextModel = undefined
+      await hold?.()
       const stream = JSON.parse(body).stream
       const call = { id: 'think-1', type: 'function', function: { name: 'think', arguments: '{"thoughts":"fixture"}' } }
       if (stream) {
@@ -74,10 +85,26 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     const original = JSON.parse(first.stdout)
     expect(original.stopReason).toBe('budget_exhausted')
     assertTerminal(original)
-    const interrupted = await cli(['agent', 'interrupt', 'cli-case'])
-    expect(interrupted.code).toBe(0)
-    expect(JSON.parse(interrupted.stdout).status).toBe('interrupt-signaled')
-    const paused = JSON.parse((await cli(['agent', 'resume', 'cli-case'])).stdout)
+    expect(JSON.parse((await cli(['agent', 'interrupt', 'cli-case'])).stdout).status).toBe('no-active-run')
+    const cliHold = holdNextModel()
+    const pendingCli = cli(['agent', 'resume', 'cli-case'])
+    try {
+      await cliHold.ready
+      const state = JSON.parse((await cli(['agent', 'state', 'cli-case'])).stdout)
+      expect(state.latestCheckpoint.runId).toBe(original.runId)
+      const id = state.activeOperation.runId
+      expect(id).not.toBe(original.runId)
+      const calls = requests
+      const rival = await cli(['agent', 'run', 'worker', '--context-id', 'cli-case', '--input', 'rival'])
+      expect(rival.code).toBe(1)
+      expect(JSON.parse(rival.stderr).error.code).toBe('CONTEXT_BUSY')
+      expect(requests).toBe(calls)
+      expect(JSON.parse((await cli(['agent', 'interrupt', 'cli-case', '--run-id', original.runId])).stdout).status).toBe('no-active-run')
+      const interrupted = await cli(['agent', 'interrupt', 'cli-case', '--run-id', id])
+      expect(interrupted.code).toBe(0)
+      expect(JSON.parse(interrupted.stdout).status).toBe('interrupt-signaled')
+    } finally { cliHold.release() }
+    const paused = JSON.parse((await pendingCli).stdout)
     expect(paused.runId).not.toBe(original.runId)
     expect(paused.stopReason).toBe('interrupted')
     assertTerminal(paused)
@@ -99,7 +126,7 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     })
     const base = `http://127.0.0.1:${port}`
     expect(await (await fetch(base + '/health')).json()).toEqual({ ok: true })
-    const post = (route: string) => fetch(base + route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contextId: 'http-case', input: 'i' }), signal: AbortSignal.timeout(10000) })
+    const post = (route: string, fields = {}) => fetch(base + route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contextId: 'http-case', input: 'i', ...fields }), signal: AbortSignal.timeout(10000) })
     async function turn(route: string) {
       const response = await post(route)
       expect(response.status).toBe(200)
@@ -112,9 +139,28 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     mode = 'loop'
     const httpFirst = await turn('/chat')
     expect(httpFirst.stopReason).toBe('budget_exhausted')
-    expect(await (await post('/interrupt')).json()).toMatchObject({ signaled: true })
-    expect(await (await post('/context/state')).json()).toMatchObject({ exists: true, interruptSignaled: true })
-    expect((await turn('/resume')).stopReason).toBe('interrupted')
+    expect(await (await post('/interrupt')).json()).toMatchObject({ signaled: false })
+    const httpHold = holdNextModel()
+    const pendingHttp = turn('/resume')
+    try {
+      await httpHold.ready
+      const state = await (await post('/context/state')).json() as {
+        latestCheckpoint: { runId: string }; activeOperation: { runId: string }
+      }
+      expect(state.latestCheckpoint.runId).toBe(httpFirst.runId)
+      const id = state.activeOperation.runId
+      expect(id).not.toBe(httpFirst.runId)
+      const calls = requests
+      const rejection = await (await post('/chat')).text()
+      expect([...rejection.matchAll(/^event: (.+)$/gm)].map(match => match[1])).toEqual(['error', 'agent.run.completed'])
+      expect(rejection).toContain('CONTEXT_BUSY')
+      expect(rejection).not.toContain(id)
+      expect(requests).toBe(calls)
+      expect(await (await post('/interrupt', { runId: httpFirst.runId })).json()).toMatchObject({ signaled: false })
+      expect(await (await post('/interrupt', { runId: id })).json()).toMatchObject({ signaled: true })
+      expect(await (await post('/context/state')).json()).toMatchObject({ exists: true, interruptSignaled: true })
+    } finally { httpHold.release() }
+    expect((await pendingHttp).stopReason).toBe('interrupted')
     mode = 'text'
     const httpResumed = await turn('/resume')
     expect(httpResumed.stopReason).toBe('model_stop')

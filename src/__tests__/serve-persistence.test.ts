@@ -85,11 +85,11 @@ describe('#130 buildServeStores — backend selection', () => {
     const re = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
     const events = await re.eventStore.readByRunId('run-1')
     expect(events[0]).toMatchObject({ runId: 'run-1', type: 'agent.run.started' })
-    expect(events[1]).toMatchObject({ runId: 'run-1', type: 'agent.run.completed', payload: { status: 'interrupted' } })
+    expect(events).toHaveLength(1)
     closeIfPossible(re.stateStore)
   })
 
-  it('reconciles an abandoned persisted run exactly once on restart', async () => {
+  it('only reconciles legacy abandoned runs during explicit offline migration', async () => {
     const runsDir = path.join(tmpDir, 'runs')
     fs.mkdirSync(runsDir, { recursive: true })
     const started: Event = {
@@ -107,6 +107,8 @@ describe('#130 buildServeStores — backend selection', () => {
     )
 
     const first = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
+    expect(await first.eventStore.readByRunId('run-abandoned')).toHaveLength(1)
+    expect(await new Milkie(first).migrateSessions({ confirmedStopped: true })).toEqual({ migrated: true })
     const firstEvents = await first.eventStore.readByRunId('run-abandoned')
     expect(firstEvents.filter(event => event.type === 'agent.run.completed')).toHaveLength(1)
     expect(firstEvents.at(-1)?.payload).toMatchObject({
@@ -119,6 +121,7 @@ describe('#130 buildServeStores — backend selection', () => {
     closeIfPossible(first.stateStore)
 
     const second = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
+    expect(await new Milkie(second).migrateSessions({ confirmedStopped: true })).toEqual({ migrated: false })
     const secondEvents = await second.eventStore.readByRunId('run-abandoned')
     expect(secondEvents.filter(event => event.type === 'agent.run.completed')).toHaveLength(1)
     closeIfPossible(second.stateStore)
