@@ -12,7 +12,7 @@
 |---|---|---|
 | [01-registration](01-registration.md) | Agent 注册与配置 | 已有入口；通过范围以核验记录为准 |
 | [02-model-connection](02-model-connection.md) | 模型连接与单次调用 | 已有入口；通过范围以核验记录为准 |
-| [03-run-control](03-run-control.md) | 执行、停止原因与交付物 | 已有入口；通过范围以核验记录为准 |
+| [03-run-control](03-run-control.md) | 执行、停止原因与交付物 | #286：SDK 执行引擎新旧导入与文档职责 |
 | [04-interrupt-resume](04-interrupt-resume.md) | 中断、恢复与执行边界 | #259/#260 修复候选；按新 runId 验证 |
 | [05-tools](05-tools.md) | 工具调用、计划与命令执行 | 已有入口；通过范围以核验记录为准 |
 | [06-subagents](06-subagents.md) | 子执行与并行协作 | #261 修复候选；结构化结果 |
