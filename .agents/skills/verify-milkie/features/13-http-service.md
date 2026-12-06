@@ -20,6 +20,7 @@
 | 错误/断连 | 运行时错误、缺少 contextId、未知路由；客户端中途断开，再发 health | 错误帧和终态可区分；缺字段 400、未知路由 404；断连不导致服务崩溃；断连不自动等同取消。 |
 | 结果一致性 | 模型持续工具调用至 max_iterations；比较 SDK、持久化结束记录与 SSE | 三者保留相同 stopReason/stopCode/partial/artifacts/checkpointId/error；SSE 保留 output/runId/contextId。 |
 | 退出 | 保持 stdin 打开进行请求，再 SIGTERM 或关闭 stdin | 进程退出，无残留监听；只清理本次启动的 PID。 |
+| #285 S5.A1 / S5.A2 | 离线迁入旧 SQLite/JSONL 后重新启动真实 serve，和 SDK/CLI 结果对账；在明确的各后端验证活动控制 | 原 ID 和历史可读；未迁移的非空域不能写入，普通 serve 不补终态。HTTP 不开放受信解除；详情见 [14 持久化](14-persistence.md)。 |
 
 ## 验证方法
 

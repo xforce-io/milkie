@@ -1,4 +1,22 @@
-import type { IStateStore } from '../types/store.js'
+import type { IAtomicSessionStore } from '../types/store.js'
+
+const COMMIT_SESSION = `
+  local count = tonumber(ARGV[1])
+  for i = 1, count do
+    local exists = ARGV[2 * i] == '1'
+    local current = redis.call('GET', KEYS[i])
+    if (exists and current ~= ARGV[2 * i + 1]) or (not exists and current ~= false) then
+      return 0
+    end
+  end
+  local writes = {}
+  for i = count + 1, #KEYS do
+    writes[#writes + 1] = KEYS[i]
+    writes[#writes + 1] = ARGV[count + i + 1]
+  end
+  if #writes > 0 then redis.call('MSET', unpack(writes)) end
+  return 1
+`
 
 export interface RedisStoreOptions {
   host?:     string
@@ -6,6 +24,7 @@ export interface RedisStoreOptions {
   db?:       number
   password?: string
   url?:      string
+  path?:     string
   lazyConnect?:          boolean
   maxRetriesPerRequest?: number
   connectTimeout?:       number
@@ -13,8 +32,10 @@ export interface RedisStoreOptions {
   retryStrategy?:        (times: number) => number | void | null
 }
 
-export class RedisStore implements IStateStore {
+export class RedisStore implements IAtomicSessionStore {
   private client: import('ioredis').Redis | null = null
+  private sessionClient?: import('ioredis').Redis
+  private sessionConnecting?: Promise<void>
   private readonly options: RedisStoreOptions
 
   constructor(options: RedisStoreOptions = {}) {
@@ -33,6 +54,7 @@ export class RedisStore implements IStateStore {
       })
     } else {
       this.client = new Redis({
+        path:     this.options.path,
         host:     this.options.host ?? 'localhost',
         port:     this.options.port ?? 6379,
         db:       this.options.db ?? 0,
@@ -79,6 +101,32 @@ export class RedisStore implements IStateStore {
     return result === 1
   }
 
+  async commitSession(
+    checks: Parameters<IAtomicSessionStore['commitSession']>[0],
+    writes: Parameters<IAtomicSessionStore['commitSession']>[1],
+  ): Promise<boolean> {
+    if (!this.client) throw new Error('RedisStore is not initialized')
+    if (!this.sessionClient) {
+      // Retrying an unacknowledged CAS can turn a successful commit into an
+      // apparent comparison failure. Bound the wait and let the coordinator
+      // read back the mutation identity on the ordinary connection instead.
+      this.sessionClient = this.client.duplicate({
+        lazyConnect: true, autoResendUnfulfilledCommands: false, enableOfflineQueue: false, commandTimeout: 5_000,
+      })
+      this.sessionClient.on('error', () => undefined)
+      this.sessionConnecting = this.sessionClient.connect().finally(() => { this.sessionConnecting = undefined })
+    }
+    await this.sessionConnecting
+    const keys = [...checks.map(({ key }) => key), ...writes.map(({ key }) => key)]
+    const expected = checks.flatMap(({ expected }) => expected === undefined ? ['0', ''] : ['1', JSON.stringify(expected)])
+    const values = writes.map(({ value }) => {
+      const serialized = JSON.stringify(value)
+      if (serialized === undefined) throw new TypeError('Session writes require JSON values')
+      return serialized
+    })
+    return await this.sessionClient.eval(COMMIT_SESSION, keys.length, ...keys, checks.length, ...expected, ...values) === 1
+  }
+
   async delete(key: string): Promise<void> {
     if (!this.client) throw new Error('RedisStore is not initialized')
     await this.client.del(key)
@@ -117,6 +165,8 @@ export class RedisStore implements IStateStore {
 
   async disconnect(): Promise<void> {
     if (!this.client) return
+    this.sessionClient?.disconnect()
+    this.sessionClient = undefined
     this.client.disconnect()
     this.client = null
   }

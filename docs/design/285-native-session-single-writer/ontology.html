@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Milkie #285 会话运行控制</title>
+<style>
+:root{color-scheme:light;--paper:#f7f8fa;--ink:#172436;--sub:#40516a;--line:#ccd7e5;--blue:#204c82;--note:#eef3fa}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.65 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1040px;margin:auto;padding:2.6rem 1.25rem 3rem}h1,h2,h3{line-height:1.28}h1{margin:0;font-size:clamp(1.85rem,5vw,3rem);letter-spacing:-.035em}
+header p,.description{color:var(--sub)}a{color:var(--blue);text-underline-offset:.17em}nav{display:flex;flex-wrap:wrap;gap:.5rem 1.1rem;padding:.9rem 0;border-block:1px solid var(--line)}
+section + section{margin-top:2.1rem}section{scroll-margin-top:1rem}dl{display:grid;grid-template-columns:minmax(7rem,11rem) 1fr;margin:0}
+dt,dd{margin:0;padding:.7rem .35rem;border-top:1px solid var(--line)}dt{font-weight:700}ol,ul{margin:0;padding-left:1.35rem}li+li{margin-top:.45rem}
+article{margin:1rem 0;padding:1rem 1.2rem;background:#fff;border:1px solid var(--line);border-radius:.45rem;scroll-margin-top:1rem}
+article h3{margin:.15rem 0 .65rem}.branches{background:var(--note);margin:.8rem 0 0;padding:.65rem .8rem .65rem 1.9rem;border-left:3px solid var(--blue)}
+footer{color:var(--sub);margin-top:2rem;font-size:.9rem}@media(max-width:500px){dl{grid-template-columns:1fr}dd{border-top:0;padding-top:0}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Milkie 会话运行控制</h1><p>#285 · 产品交互与对象关系 · L1 v0.1 产品基线已批准</p></header>
+<nav aria-label="页内导航"><a href="#objects">对象与关系</a><a href="#flows">核心交互</a><a href="#s1">并发</a><a href="#s2">中断</a><a href="#s3">恢复与导入</a><a href="#s4">失联解除</a><a href="#s5">升级</a></nav>
+<section id="objects">
+<h2>对象、行动与风险</h2>
+<dl>
+<dt>Milkie 会话</dt><dd><code>contextId</code> 标识一条会话主线。会话可以承载多个先后完成的 run，当前写入占用最多一个。</dd>
+<dt>活动执行</dt><dd>普通启动或恢复生成 <code>runId</code>。调用方可查询并中断。占用是本次执行或导入对会话主线的写入资格。</dd>
+<dt>checkpoint</dt><dd>已有快照由 <code>checkpointId</code> 精确定位。同一快照可以是某次 run 的恢复来源，也可以是会话的最新恢复位置。</dd>
+<dt>调用方</dt><dd>提交、查询、中断、恢复或导入。并发被拒后自行决定是否重新提交。</dd>
+<dt>受信宿主</dt><dd>核对原占用的执行身份、停止事实和工具效果。通过管理入口对指定占用提交解除依据。</dd>
+<dt>主要风险</dt><dd>重复调用工具、旧中断命中新执行、旧写者覆盖恢复位置、把失联误判为停止。系统保留现存占用，直到安全结束或按原占用身份完成核对。</dd>
+</dl>
+</section>
+<section id="flows">
+<h2>核心交互</h2>
+<article id="s1"><h3>S1 · 同会话互斥与跨会话并行</h3>
+<ol><li>调用方同时向会话 A 提交两次执行。</li><li>第一条已获占用的请求启动，调用方可查询它的活动 run。</li><li>同一时刻向会话 B 提交，B 独立启动和完成。</li></ol>
+<ul class="branches"><li>A 的另一请求在模型或工具启动前收到 <code>CONTEXT_BUSY</code>，由调用方在合适时机重新提交。</li></ul>
+</article>
+<article id="s2"><h3>S2 · 查询与中断</h3>
+<ol><li>调用方查询会话，分别看到活动执行和最新已保存的 checkpoint。</li><li>调用方发送目标 <code>runId</code>，看到已受理。到达可中断点后，目标结果转为中断。</li><li>再启动一次，观察其活动身份与历史恢复来源。</li></ol>
+<ul class="branches"><li>空闲、旧目标和目标变化都返回无匹配活动执行，后续 run 未被预约中断。</li><li>SSE 冲突请求只看到自己的拒绝和结束帧。客户端断开仍只解除订阅。</li></ul>
+</article>
+<article id="s3"><h3>S3 · 精确恢复与导入</h3>
+<ol><li>调用方提供历史 <code>checkpointId</code>，会话受理后创建新的 run。</li><li>查询新 run，核对恢复来源和旧记录。执行符合发布条件时成为新的恢复位置。</li><li>另一个调用方导入会话，若带条件则核对预期的最新 run，再提交导入结果。</li></ol>
+<ul class="branches"><li>精确 ID 缺失时返回找不到快照。并发导入或运行返回占用冲突。期望指针变化返回条件冲突。迟到的旧写入无法更新最新位置。</li></ul>
+</article>
+<article id="s4"><h3>S4 · 失联、核对、解除</h3>
+<ol><li>活动执行失联。调用方查询得到未知状态，重新启动仍被占用阻断。</li><li>受信宿主核对同一占用的执行身份和停止证据，单独记录工具效果核对。</li><li>宿主提交原占用标识和理由，系统记录审计并解除。调用方显式重新启动。</li></ol>
+<ul class="branches"><li>缺少停止依据、占用已变化或操作未经授权时保留当前占用。重复提交对同一占用返回已解除，不影响新 run。</li></ul>
+</article>
+<article id="s5"><h3>S5 · 升级后继续使用会话</h3>
+<ol><li>宿主停旧写入进程并迁移状态，启动新版本。</li><li>调用方按原入口读取历史、导出会话或恢复精确快照。</li><li>使用无事件存储的配置时，从活动查询和中断入口管理当前 run。</li></ol>
+<ul class="branches"><li>迁移校验或自定义存储能力不足时给出明确错误，原数据保留以供核对或恢复。</li></ul>
+</article>
+</section>
+<footer><a href="product.md">L1 产品设计</a> · <a href="technical.md">L2 技术设计</a></footer>
+</main>
+</body>
+</html>

@@ -28,6 +28,30 @@ export interface IEventStore {
    * `fromIndex` is inclusive; if `count` is omitted, returns to end.
    */
   readRange(runId: string, fromIndex: number, count?: number): Promise<Event[]>
+  /** Optional enumeration for offline migration and new-domain preflight. */
+  listRunIds?(): Promise<string[]>
+}
+
+/** Optional atomic append capability. An equal (runId, eventId, content) is a
+ * no-op; a different payload for the same identity is a conflict. An exact
+ * checkpoint ID must not be reused by another event in the same run. */
+export interface IIdempotentEventStore extends IEventStore {
+  appendIfAbsent(event: Event): Promise<boolean>
+}
+
+export function isIdempotentEventStore(store: IEventStore): store is IIdempotentEventStore {
+  return typeof (store as Partial<IIdempotentEventStore>).appendIfAbsent === 'function'
+}
+
+export type TerminalAppendResult = 'appended' | 'existing' | 'no_started'
+
+export interface IManagedRunEventStore extends IEventStore {
+  /** Atomically checks this attempt's started and reserved terminal IDs. */
+  appendManagedTerminal(event: Event, startedId: string, options?: { live?: boolean }): Promise<TerminalAppendResult>
+}
+
+export function isManagedRunEventStore(store: IEventStore): store is IManagedRunEventStore {
+  return typeof (store as Partial<IManagedRunEventStore>).appendManagedTerminal === 'function'
 }
 
 /**

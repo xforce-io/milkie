@@ -19,6 +19,16 @@ export interface IStateStore {
   list(prefix: string): Promise<Array<{ key: string; value: unknown }>>
 }
 
+/** Optional capability for session coordination. All comparisons and writes
+ * share one atomic domain. Undefined expectations mean absent (including
+ * expired); writes are JSON values and replace any previous TTL. */
+export interface IAtomicSessionStore extends IStateStore {
+  commitSession(
+    checks: ReadonlyArray<{ key: string; expected: unknown }>,
+    writes: ReadonlyArray<{ key: string; value: unknown }>,
+  ): Promise<boolean>
+}
+
 export interface AgentCheckpoint {
   checkpointId: string
   sequence:     number
@@ -75,6 +85,8 @@ export interface ChildAgentRecord extends Omit<import('../trace/types.js').Agent
   agentId:       string
   runId?:        string
   contextId?:    string
+  operationId?:  string
+  parentOperationId?: string
   checkpointId?: string
   status:        'running' | 'success' | 'error' | 'interrupted'
 }

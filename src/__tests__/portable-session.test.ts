@@ -7,6 +7,7 @@ import { Milkie } from '../runtime/Milkie'
 import { MemoryStore } from '../store/MemoryStore'
 import { MemoryEventStore } from '../trace/MemoryEventStore'
 import { checkpointFromEvents } from '../trace/diagnostics/checkpointFromEvents'
+import { preparePortableSession } from '../runtime/PortableSession'
 import type { IModelGateway, ModelRequest, ModelResponse } from '../types/model'
 import type { AgentConfig } from '../types/agent'
 import type { ToolDefinition } from '../types/tool'
@@ -59,6 +60,45 @@ const recorderAgent: AgentConfig = {
 }
 
 describe('#84 portable session export', () => {
+  it('projects the published root checkpoint for v1 while restoring the hidden tail in original order', async () => {
+    const eventStore = new MemoryEventStore()
+    const milkie = new Milkie({ stateStore: new MemoryStore(), eventStore, gateway: endTurnGateway() })
+    milkie.registerAgent(recorderAgent)
+    const result = await milkie.invoke({ agentId: 'recorder', contextId: 'project', goal: 'test', input: 'test' })
+    const session = await milkie.exportSession('project')
+    const a = session.events.find(event => event.type === 'agent.checkpoint')!
+    const checkpointA = checkpointFromEvents([a])!
+    const b = { ...a, id: 'only-appended', payload: { checkpoint: { ...checkpointA, checkpointId: 'b' } } }
+    const after = { ...a, id: 'after-snapshot', type: 'clock.read' as const, payload: { value: 1 } }
+    const raw = [...session.events, b, after]
+    await eventStore.append(b)
+    await eventStore.append(after)
+    const bundle = await milkie.exportSession('project')
+    expect(bundle.events).toEqual([...session.events, after])
+    expect(bundle.rootCheckpointTail).toEqual([{ position: raw.length - 2, event: b }])
+    const targetEvents = new MemoryEventStore()
+    const target = new Milkie({ stateStore: new MemoryStore(), eventStore: targetEvents })
+    await target.importSession(bundle)
+    expect(await targetEvents.readByRunId(result.agentRunId)).toEqual(raw)
+    expect((await target.getContextState('project')).latestCheckpoint).toEqual({ runId: result.agentRunId, checkpointId: result.checkpointId })
+    expect(preparePortableSession(bundle)).toMatchObject({
+      reference: { runId: result.agentRunId, checkpointId: result.checkpointId }, events: raw,
+    })
+    const legacy = { ...session, manifest: { ...session.manifest, latestCheckpointId: undefined } }
+    expect(preparePortableSession({ ...legacy, events: raw }).reference).toEqual({ runId: result.agentRunId, checkpointId: 'b' })
+    expect(() => preparePortableSession({ ...bundle, manifest: { ...bundle.manifest, latestCheckpointId: 'b' } })).toThrow(/disagrees/)
+    // A repeated import in the original SDK could duplicate an entire run.
+    expect(preparePortableSession({ ...legacy, events: [...raw, ...session.events] }).reference)
+      .toEqual({ runId: result.agentRunId, checkpointId: result.checkpointId })
+    expect(() => preparePortableSession({ ...session, events: [...raw, { ...b, payload: a.payload }] })).toThrow(/Conflicting/)
+    const shadow = { ...a, id: 'shadow', payload: { checkpoint: { ...checkpointA, goal: 'bad snapshot' } } }
+    await expect(milkie.importSession({ ...session, events: [...session.events, shadow] }))
+      .rejects.toMatchObject({ code: 'INVALID_PORTABLE_SESSION' })
+    await expect(milkie.importSession({ ...session, events: session.events.map(event => event.id === a.id ? shadow : event) }))
+      .rejects.toMatchObject({ code: 'SESSION_EVENT_CONFLICT' })
+    expect(await eventStore.readByRunId(result.agentRunId)).toEqual(raw)
+  })
+
   it('exports a versioned payload with the run-tree events and context vars', async () => {
     const stateStore = new MemoryStore()
     const eventStore = new MemoryEventStore()
@@ -129,7 +169,7 @@ describe('#84 portable session round-trip (single agent)', () => {
     expect(prompt).toContain('fact1')
   })
 
-  it('does not let a delayed conditional import replace a newer checkpoint', async () => {
+  it('holds off competing writes during import and retries partial event preparation without publishing it', async () => {
     const src = new Milkie({
       stateStore: new MemoryStore(),
       eventStore: new MemoryEventStore(),
@@ -137,32 +177,45 @@ describe('#84 portable session round-trip (single agent)', () => {
     })
     src.registerAgent(recorderAgent)
     const contextId = 'ctx-import-race'
-    await src.invoke({ agentId: 'recorder', goal: 'g', input: 'old', contextId })
+    const invoke = (milkie: Milkie, input: string) => milkie.invoke({ agentId: 'recorder', goal: 'g', input, contextId })
+    await invoke(src, 'incoming')
+    await src.setContextVar(contextId, 'included', 'incoming')
     const session = await src.exportSession(contextId)
 
-    class AdvanceBeforeCasStore extends MemoryStore {
-      override async compareAndSet(key: string, expected: unknown, value: unknown): Promise<boolean> {
-        await this.set(key, 'newer-run')
-        return super.compareAndSet(key, expected, value)
-      }
-    }
-
-    const stateStore = new AdvanceBeforeCasStore()
-    await stateStore.set(
-      `context:${contextId}:checkpoint-run:latest`,
-      session.manifest.latestRunId,
-    )
-    const dst = new Milkie({
-      stateStore,
-      eventStore: new MemoryEventStore(),
-      gateway: endTurnGateway(),
-    })
+    const eventStore = new MemoryEventStore()
+    const dst = new Milkie({ stateStore: new MemoryStore(), eventStore, gateway: endTurnGateway() })
     dst.registerAgent(recorderAgent)
+    const initial = await invoke(dst, 'target')
+    await dst.setContextVar(contextId, 'included', 'target')
+    await dst.setContextVar(contextId, 'excluded', 'keep')
+    const options = { expectedLatestRunId: initial.agentRunId }
+    const append = eventStore.appendIfAbsent.bind(eventStore)
+    let reached!: () => void, release!: () => void
+    const prepared = new Promise<void>(resolve => { reached = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    jest.spyOn(eventStore, 'appendIfAbsent').mockImplementationOnce(async event => {
+      await append(event)
+      reached()
+      await gate
+      throw new Error('preparation failed')
+    })
+    const importing = dst.importSession(session, options)
+    const failure = expect(importing).rejects.toThrow('preparation failed')
+    await prepared
+    try {
+      await expect(invoke(dst, 'must not start')).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      await expect(dst.importSession(session, { expectedLatestRunId: 'stale' })).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      expect((await dst.getContextState(contextId)).activeOperation?.kind).toBe('import')
+      expect((await dst.exportSession(contextId)).manifest.latestRunId).toBe(initial.agentRunId)
+    } finally { release() }
+    await failure
+    expect(await dst.getContextVar(contextId, 'included')).toBe('target')
+    expect((await dst.exportSession(contextId)).manifest.latestRunId).toBe(initial.agentRunId)
+    await dst.importSession(session, options)
+    expect(await dst.listContextVars(contextId)).toEqual({ included: 'incoming', excluded: 'keep' })
+    expect(await eventStore.readByRunId(session.manifest.latestRunId)).toEqual(session.events)
 
-    await expect(
-      dst.importSession(session, { expectedLatestRunId: session.manifest.latestRunId }),
-    ).rejects.toThrow(/advanced after export/)
-    expect(await stateStore.get(`context:${contextId}:checkpoint-run:latest`)).toBe('newer-run')
+    await expect(dst.importSession(session, options)).rejects.toMatchObject({ code: 'SESSION_IMPORT_CONFLICT' })
   })
 })
 

@@ -138,6 +138,14 @@ for the full contract and
 [agent registration design](./docs/superpowers/specs/2026-05-24-agent-registration-design.md)
 for the `.milkie/agents.json` manifest convention.
 
+### Upgrading and recovering persistent sessions
+
+Within one state domain, each `contextId` admits only one run or import at a time. `milkie agent state <contextId>` shows the active operation separately from the published checkpoint. Use `agent interrupt <contextId> --run-id <id>` to target a run (also pass `--operation-id` for a reusable SDK run ID). Interrupts do not queue while idle.
+
+Before upgrading an existing SQLite/JSONL domain, **stop every legacy writer and back up state, variables, and events**. Run `milkie agent migrate-sessions --data-dir <existing-dir>` before reopening the domain. Use the existing project `.milkie` directory or the directory configured for `serve`. With Redis or a custom state store providing atomic session commits, a trusted host calls `migrateSessions({ confirmedStopped: true })` while all writers are stopped. When the event store cannot enumerate history, the host must verify it offline before setting `opaqueTraceVerified: true`. Legacy event interfaces still support normal runs and history, but not imports. Never mix old and new writers or run the old version directly after new writes.
+
+Neither restart nor timeout clears an abandoned operation. After confirming that execution stopped and checking external effects, a trusted host can use `milkie agent reconcile <contextId> --data-dir <existing-dir> --operation-id <id> --reason <evidence> --confirmed-stopped`, or SDK `reconcileSession`. Retrying the same operation returns its audit; releasing it does not start another run. Durable Redis requires one writable primary and logical DB, AOF with `appendfsync always` (including during rewrites), and `noeviction`. Do not roll back the state domain or automatically promote an asynchronous replica. Shared history requires a shared event domain; JSONL sharing requires reliable SQLite file locking on the same host.
+
 ---
 
 ## Core Concept: Agent = FSM

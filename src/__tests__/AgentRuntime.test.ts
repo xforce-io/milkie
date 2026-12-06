@@ -19,6 +19,12 @@ import os from 'os'
 import path from 'path'
 // ---- Fixtures ----
 
+function gate() {
+  let open!: () => void
+  const wait = new Promise<void>(resolve => { open = resolve })
+  return { open, wait }
+}
+
 function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
     agentId:      'test-agent',
@@ -35,6 +41,97 @@ function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
     ...overrides,
   }
 }
+
+describe('#285 public execution admission', () => {
+  it('shares low-level admission across executeFSM, run, continueTurn and Milkie; binds reused IDs to the attempt', async () => {
+    const stateStore = new MemoryStore()
+    const config = makeConfig({ fsm: { states: [{ name: 'act', type: 'action', handler: 'work' }] } })
+    let entered = gate(), unblock = gate()
+    const handler = jest.fn(async () => { entered.open(); await unblock.wait; return 'ok' })
+    const tools: ToolDefinition[] = [{ name: 'work', description: 'work', inputSchema: { type: 'object' }, handler }]
+    const host = new Milkie({ stateStore, tools, gateway: new SequentialGateway([]) })
+    host.registerAgent(config)
+    const make = (contextId: string) => new AgentRuntime({
+      config, contextId, agentRunId: 'reusable', goal: 'test', input: 'go', stateStore,
+      recorder: new InMemoryRecorder('trace', config.agentId), ioPort: new DefaultIOPort(new SequentialGateway([])),
+      extraTools: tools,
+    })
+    const invoke = (contextId: string) => host.invoke({ contextId, agentId: config.agentId, goal: 'test', input: 'go' })
+    const runtime = make('shared')
+    const first = runtime.executeFSM()
+    await entered.wait
+    const firstId = (await host.getContextState('shared')).activeOperation!.operationId
+    try {
+      await expect(runtime.run('loser')).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      await expect(make('shared').continueTurn('loser')).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      await expect(invoke('shared')).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      expect(handler).toHaveBeenCalledTimes(1)
+      const independent = invoke('independent')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect((await host.getContextState('independent')).activeOperation).toMatchObject({ kind: 'run', phase: 'active' })
+      expect(handler).toHaveBeenCalledTimes(2)
+      unblock.open()
+      await expect(independent).resolves.toMatchObject({ status: 'completed' })
+    } finally { unblock.open(); await first }
+
+    entered = gate(); unblock = gate()
+    const second = runtime.executeFSM()
+    await entered.wait
+    try {
+      const secondId = (await host.getContextState('shared')).activeOperation!.operationId
+      expect(secondId).not.toBe(firstId)
+      await expect(host.interruptRun('shared', 'reusable')).rejects.toMatchObject({ code: 'INTERRUPT_TARGET_INCOMPLETE' })
+      await expect(host.interruptRun('shared', 'reusable', { operationId: firstId })).resolves.toBe('no_active_run')
+      expect((await host.getContextState('shared')).interruptSignaled).toBe(false)
+      await expect(host.interruptRun('shared', 'reusable', { operationId: secondId })).resolves.toBe('signaled')
+    } finally {
+      unblock.open()
+      await expect(second).rejects.toMatchObject({ name: 'InterruptSignal' })
+    }
+  })
+
+  it('does not release a cancelled run while its action handler is still running', async () => {
+    const entered = gate(), unblock = gate()
+    const controller = new AbortController()
+    const handler = jest.fn(async () => { entered.open(); await unblock.wait; return 'settled' })
+    const host = new Milkie({ stateStore: new MemoryStore(), gateway: new SequentialGateway([]),
+      tools: [{ name: 'work', description: 'work', inputSchema: { type: 'object' }, handler }] })
+    host.registerAgent(makeConfig({ fsm: { states: [{ name: 'act', type: 'action', handler: 'work' }] } }))
+    const request = { contextId: 'cancel', agentId: 'test-agent', goal: 'go', input: 'go' }
+    const running = host.invoke({ ...request, control: { signal: controller.signal } })
+    await entered.wait
+    try {
+      controller.abort()
+      expect(await running).toMatchObject({ stopReason: 'cancelled' })
+      expect((await host.getContextState('cancel')).activeOperation?.phase).toBe('unknown')
+      await expect(host.invoke(request)).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      expect(handler).toHaveBeenCalledTimes(1)
+    } finally { unblock.open() }
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect((await host.getContextState('cancel')).activeOperation).toBeUndefined()
+    expect((await host.invoke(request)).status).toBe('completed')
+  })
+
+  it('does not enter a handler that a custom I/O port calls after its turn has ended', async () => {
+    const stateStore = new MemoryStore()
+    const ioPort = new DefaultIOPort(new SequentialGateway([]))
+    let deferred!: (signal: AbortSignal) => Promise<unknown>
+    jest.spyOn(ioPort, 'invokeTool').mockImplementationOnce(async (_name, _input, execute) => {
+      deferred = execute
+      return 'wrapper has returned'
+    })
+    const handler = jest.fn(async () => 'executed')
+    const config = makeConfig({ fsm: { states: [{ name: 'act', type: 'action', handler: 'work' }] } })
+    const runtime = new AgentRuntime({ config, contextId: 'late', goal: 'test', input: 'go', stateStore, ioPort,
+      recorder: new InMemoryRecorder('trace', config.agentId),
+      extraTools: [{ name: 'work', description: 'work', inputSchema: { type: 'object' }, handler }] })
+    expect((await runtime.run('first')).status).toBe('completed')
+    await expect(deferred(new AbortController().signal)).rejects.toMatchObject({ code: 'RUN_INTERRUPTED' })
+    expect(handler).not.toHaveBeenCalled()
+    expect((await runtime.run('second')).status).toBe('completed')
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+})
 
 // A gateway that returns a fixed response sequence
 class SequentialGateway implements IModelGateway {
@@ -294,6 +391,7 @@ describe('AgentRuntime', () => {
     it('saves interrupted checkpoints as paused with a resume state', async () => {
       const stateStore = new MemoryStore()
       const eventStore = new MemoryEventStore()
+      const gateway = new SequentialGateway([textResponse('late response')])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test interrupt',
@@ -302,10 +400,13 @@ describe('AgentRuntime', () => {
         stateStore,
         eventStore,
         recorder:   new InMemoryRecorder('trace-interrupt', 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('should not be called')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
 
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
 
       expect(result.status).toBe('interrupted')
@@ -1022,14 +1123,18 @@ describe('#148 run_command output is citable end-to-end', () => {
     })
 
     it('exposes lifecycle "interrupted" when interrupted before completing', async () => {
+      const gateway = new SequentialGateway([])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test', input: 'hi',
         stateStore: new MemoryStore(),
         recorder:   new InMemoryRecorder(undefined, 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('nope')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
       expect(result.status).toBe('interrupted')
       expect(runtime.lifecycleState).toBe('interrupted')
@@ -1050,15 +1155,19 @@ describe('#148 run_command output is citable end-to-end', () => {
 
     it('persists lifecycle "interrupted" into the checkpoint for resume', async () => {
       const eventStore = new MemoryEventStore()
+      const gateway = new SequentialGateway([])
       const runtime = new AgentRuntime({
         config:     makeConfig(),
         goal:       'test', input: 'hi', contextId: 'ctx-lc',
         stateStore: new MemoryStore(),
         eventStore,
         recorder:   new InMemoryRecorder('trace-lc', 'test-agent'),
-        ioPort:     new DefaultIOPort(new SequentialGateway([textResponse('nope')])),
+        ioPort:     new DefaultIOPort(gateway),
       })
-      runtime.interrupt()
+      jest.spyOn(gateway, 'complete').mockImplementationOnce(async () => {
+        runtime.interrupt()
+        return textResponse('late response')
+      })
       const result = await runtime.run('hi')
       expect(result.status).toBe('interrupted')
 

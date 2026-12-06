@@ -134,6 +134,14 @@ $ milkie trace inspect <runId>
 `.milkie/agents.json` manifest 约定见
 [agent registration design](./docs/superpowers/specs/2026-05-24-agent-registration-design.md)。
 
+### 持久会话升级与恢复
+
+同一状态域内，一个 `contextId` 同时只准入一次运行或导入；其他 context 可并行。`milkie agent state <contextId>` 将活动运行与已发布快照分开返回。`agent interrupt <contextId> --run-id <id>` 只中断指定运行；可复用的低层 run ID 还须附带 `--operation-id`。空闲时不为以后排队。
+
+升级已有 SQLite/JSONL 数据前，**停止所有旧写入者并备份状态库、变量和事件目录**。运行 `milkie agent migrate-sessions --data-dir <既有目录>` 后再启动新版（旧 `agent run` 通常用项目 `.milkie`，`serve` 用显式配置目录）。Redis、或提供同域原子会话提交的自定义后端，由受信宿主在停写后调用 `migrateSessions({ confirmedStopped: true })`。若事件后端无法枚举历史，宿主须先在离线环境核对 Trace，再传 `opaqueTraceVerified: true`。仅实现旧事件接口的后端仍可运行和读历史，但不支持导入。不允许新旧程序在线混写；产生新写入后不要直接回退旧程序。
+
+失联占用不会随重启或超时自动解除。受信宿主确认旧执行已停止并核对外部作用后，可用 `milkie agent reconcile <contextId> --data-dir <既有目录> --operation-id <id> --reason <核对依据> --confirmed-stopped` 或 SDK `reconcileSession` 解除；重复同一请求返回原审计。解除不会自动启动新 run。持久 Redis 必须使用同一逻辑 DB 和唯一写主、AOF `appendfsync always`、重写期间不放宽 fsync、`noeviction`，不得用异步副本自动提升或回退该域。共享运行历史还须使用同一事件域；JSONL 只支持同主机且 SQLite 文件锁可靠的共享目录。
+
 ---
 
 ## 核心概念：Agent = FSM

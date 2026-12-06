@@ -13,9 +13,8 @@ import type {
   ContextProjection,
   JSONValue,
   Message,
-  RunControlOptions,
 } from '../types/common.js'
-import type { ChildAgentRecord, IStateStore, AgentCheckpoint } from '../types/store.js'
+import type { IStateStore, AgentCheckpoint } from '../types/store.js'
 import type { ToolDefinition } from '../types/tool.js'
 import type {
   IModelGateway,
@@ -40,6 +39,8 @@ import {
   type IIOPort,
 } from './IOPort.js'
 import type { IEventStore } from '../trace/EventStore.js'
+import { isCrashSafeEventStore, isIdempotentEventStore, isManagedRunEventStore } from '../trace/EventStore.js'
+import { isNewEvent } from '../trace/eventIdentity.js'
 import { RecordingIOPort } from '../trace/RecordingIOPort.js'
 import { CausalCursor } from '../trace/CausalCursor.js'
 import type { ITraceObjectStore } from '../trace/TraceObjectStore.js'
@@ -83,15 +84,20 @@ import {
   type PortableSession,
   PORTABLE_SESSION_SCHEMA_VERSION,
   collectRunTree,
+  preparePortableSession,
+  projectPortableRunTree,
 } from './PortableSession.js'
+import { sessionError, type CheckpointReference, type RecoveryAudit, type SessionOperation, type SessionCoordinator, type SessionOperationTarget } from './SessionCoordinator.js'
+import { nativeSession, SessionRun, sessionCoordinator } from './SessionRun.js'
 import { getLogger, type ServiceLogger } from '../logging/logger.js'
+
+export { SessionImportConflictError } from './SessionCoordinator.js'
 
 /**
  * #137: read-only run-state of a context, projected from its latest checkpoint.
  * `paused` ⇔ the FSM stopped in the reserved `paused` state (entered only via
  * interrupt); `resumable` ⇔ a paused checkpoint exists to /resume from.
- * `interruptSignaled` is the transient `context:{id}:interrupt` flag — set the
- * moment interrupt is requested, before the turn has yielded to `paused`.
+ * `interruptSignaled` belongs to the active operation, not the checkpoint.
  */
 export interface ContextRunState {
   contextId:         string
@@ -100,15 +106,21 @@ export interface ContextRunState {
   resumable:         boolean
   currentState:      string | null
   interruptSignaled: boolean
+  activeOperation?: SessionOperation
+  latestCheckpoint?: CheckpointReference
 }
 
-/** A conditional session import lost to a newer completed turn. */
-export class SessionImportConflictError extends Error {
-  constructor(contextId: string, expectedLatestRunId: string) {
-    super(
-      `Session ${contextId} advanced after export; expected latest run ${expectedLatestRunId}`,
-    )
-    this.name = 'SessionImportConflictError'
+interface RunObserver {
+  onRunAdmitted?: (runId: string) => void
+}
+
+function abandonedEvent(runId: string, id: string, timestamp: number): Event {
+  return {
+    id, runId, timestamp, type: 'agent.run.completed', actor: 'runtime',
+    payload: {
+      status: 'interrupted',
+      error: { code: 'RUN_ABANDONED', message: 'Run was abandoned before recovery.', phase: 'recovery', retryable: true },
+    },
   }
 }
 
@@ -146,6 +158,7 @@ export interface MilkieOptions {
 
 export class Milkie {
   private readonly stateStore:      IStateStore
+  private readonly sessions:        SessionCoordinator
   private readonly gatewayOverride: IModelGateway | null
   private readonly defaultModel:    ModelConfig | null
   private readonly extraTools:      ToolDefinition[]
@@ -170,6 +183,7 @@ export class Milkie {
     this.extraTools      = [...(opts.tools ?? [])]   // copy: never mutate the caller's array
     this.trajectoryStore = opts.trajectoryStore  ?? null
     this.eventStore      = opts.eventStore       ?? null
+    this.sessions        = sessionCoordinator(this.stateStore, this.eventStore)
     this.traceObjectStore = opts.traceObjectStore ?? null
     this.outcomeFinalizationStore = opts.outcomeFinalizationStore ?? null
     this.log             = opts.logger           ?? getLogger()
@@ -232,6 +246,7 @@ export class Milkie {
     runId: string,
     cursor?: CausalCursor,
     trustedProvider?: TrustedProviderFamily | 'unknown',
+    run?: SessionRun,
   ): IIOPort {
     const base = new DefaultIOPort(gateway)
     return this.eventStore
@@ -243,6 +258,7 @@ export class Milkie {
           this.traceObjectStore ?? undefined,
           cursor,
           trustedProvider,
+          run?.eventIds,
         )
       : base
   }
@@ -251,7 +267,7 @@ export class Milkie {
     if (!this.eventStore) return undefined
     const eventStore = this.eventStore
     const objectStore = this.traceObjectStore ?? undefined
-    return async (childRunId, childConfig, start) => {
+    return async (childRunId, childConfig, start, eventIds) => {
       const gw     = this.resolveGateway(childConfig)
       const cursor = new CausalCursor()
       const trusted = this.trustedProviderFamily(childConfig)
@@ -263,6 +279,7 @@ export class Milkie {
         objectStore,
         cursor,
         trusted,
+        eventIds,
       )
       await port.attach(start)
       return { port, finish: (c) => port.detach(c), cursor }
@@ -407,35 +424,71 @@ export class Milkie {
     }
   }
 
-  async invoke(request: AgentInvokeRequest): Promise<AgentResult> {
-    const control = resolveIOInvocationControl(request.control)
+  async invoke(request: AgentInvokeRequest, observer?: RunObserver): Promise<AgentResult> {
+    return this.executeSession(request.contextId ?? uuid(), request, observer)
+  }
+
+  /** Resume from the published checkpoint selected by admission itself. */
+  async resumeContext(
+    contextId: string,
+    options: Partial<Pick<AgentInvokeRequest, 'agentId' | 'goal' | 'input' | 'control' | 'onModelEvent'>> & RunObserver = {},
+  ): Promise<AgentResult> {
+    return this.executeSession(contextId, { ...options, input: options.input ?? '' }, options, { id: `context:${contextId}:checkpoint:latest` })
+  }
+
+  async resume(
+    checkpointId: string,
+    agentId: string,
+    goal: string,
+    input: string,
+    opts?: Pick<AgentInvokeRequest, 'onModelEvent' | 'control'> & RunObserver,
+  ): Promise<AgentResult> {
+    const alias = /^context:(.+):checkpoint(?::latest)?$/.exec(checkpointId)
+    // The old run-key form is more specific than a context alias.
+    const legacyRunId = checkpointId.match(alias ? /:run:([^:]+):checkpoint(?::latest)?$/ : /:run:([^:]+):checkpoint(?:$|:)/)?.[1]
+    if (alias && !legacyRunId) return this.resumeContext(alias[1]!, { ...opts, agentId, goal, input })
+    const checkpoint = await this.resolveCheckpoint(checkpointId, legacyRunId)
+    if (!checkpoint) throw sessionError('CHECKPOINT_NOT_FOUND', `Checkpoint not found: "${checkpointId}"`)
+    return this.executeSession(checkpoint.meta.contextId ?? uuid(), { ...opts, agentId, goal, input }, opts, { id: checkpointId, checkpoint })
+  }
+
+  private async executeSession(
+    contextId: string,
+    request: Omit<AgentInvokeRequest, 'agentId' | 'goal'> & { agentId?: string; goal?: string },
+    observer?: RunObserver,
+    resume?: { id: string; checkpoint?: AgentCheckpoint },
+  ): Promise<AgentResult> {
+    resolveIOInvocationControl(request.control)
+    const agentRunId = uuid()
+    const { operation, latest } = await this.sessions.acquire(contextId, {
+      kind: 'run', runId: agentRunId, traced: !!this.eventStore,
+    })
+    const run = new SessionRun(this.sessions, operation, latest)
+    try {
+      const checkpoint = resume?.checkpoint ?? await this.readReference(latest)
+      if (resume && !checkpoint) throw sessionError('CHECKPOINT_NOT_FOUND', `Checkpoint not found: "${resume.id}"`)
+      return await this.runAdmitted(
+        run, { ...request, agentId: request.agentId ?? checkpoint!.meta.agentId, goal: request.goal ?? checkpoint!.goal },
+        checkpoint, !!resume, observer,
+      )
+    } finally {
+      await run.finish()
+    }
+  }
+
+  private async runAdmitted(
+    run: SessionRun, request: AgentInvokeRequest, restoredCheckpoint: AgentCheckpoint | null,
+    resuming: boolean, observer?: RunObserver,
+  ): Promise<AgentResult> {
+    const { contextId, runId: agentRunId } = run.operation as SessionOperation & { runId: string }
     const config = this.agents.get(request.agentId)
     if (!config) {
       throw new Error(`Agent not found: "${request.agentId}". Call registerAgent() or loadAgentFile() first.`)
     }
 
-    const gateway  = this.resolveGateway(config)
-    const contextId = request.contextId ?? uuid()
-
-    // Check for an existing context checkpoint (multi-turn continuation).
-    // #73: the event log is the source of truth for resume state — read the
-    // context's latest checkpointed run via the routing pointer and project the
-    // checkpoint from its events; fall back to the legacy stateStore blob.
-    // #128: the run this turn continues from (= the session's previous run). Used
-    // both to restore the checkpoint and to chain runs for getSessionHistory.
-    let restoredCheckpoint: AgentCheckpoint | null = null
-    let previousRunId: string | undefined
-    if (request.contextId) {
-      previousRunId = await this.stateStore.get(`context:${request.contextId}:checkpoint-run:latest`) as string | undefined
-      if (previousRunId && this.eventStore) {
-        restoredCheckpoint = checkpointFromEvents(await this.eventStore.readByRunId(previousRunId))
-      }
-      if (!restoredCheckpoint) {
-        restoredCheckpoint = (await this.stateStore.get(`context:${request.contextId}:checkpoint:latest`) as AgentCheckpoint | null) ?? null
-      }
-    }
-
-    const agentRunId = uuid()
+    const gateway = this.resolveGateway(config)
+    const previousRunId = resuming ? restoredCheckpoint?.meta.agentRunId : run.latest?.runId
+    const traceId = resuming ? restoredCheckpoint?.meta.traceId || undefined : undefined
     const runtimeConfig = { ...config, model: this.resolveModel(config) }
     const childRecorderFactory = this.trajectoryStore
       ? (childConfig: AgentConfig, childContextId: string, childTraceId: string) =>
@@ -452,19 +505,20 @@ export class Milkie {
         agentRunId,
         contextId,
         agentId: config.agentId,
+        ...(traceId ? { traceId } : {}),
         resolvedManifest: this.buildResolvedManifest(config),
       })
-      : new InMemoryRecorder(undefined, config.agentId)
+      : new InMemoryRecorder(traceId, config.agentId)
 
     const causalCursor = new CausalCursor()
-    const ioPort = this.wrapIOPort(gateway, agentRunId, causalCursor, this.trustedProviderFamily(config))
+    const ioPort = this.wrapIOPort(gateway, agentRunId, causalCursor, this.trustedProviderFamily(config), run)
     const makeChildPort = this.buildMakeChildPort()
 
     // #83: snapshot this context's persistent vars at invoke entry (next-invoke visibility).
-    const sessionVariables = await this.listContextVars(contextId)
+    const sessionVariables = resuming ? undefined : await this.listContextVars(contextId)
     // #146: snapshot delivered projections at invoke entry; later attaches are
     // visible on the next invoke, matching #83's isolation semantics.
-    const externalProjections = await this.listContextProjections(contextId)
+    const externalProjections = resuming ? undefined : await this.listContextProjections(contextId)
 
     const runtime = new AgentRunExecutor({
       config: runtimeConfig,
@@ -476,6 +530,7 @@ export class Milkie {
       contextId,
       agentRunId,
       stateStore:      this.stateStore,
+      [nativeSession]: { run },
       recorder,
       ioPort,
       eventStore:      this.eventStore ?? undefined,
@@ -499,134 +554,154 @@ export class Milkie {
     }
 
     const rec = ioPort instanceof RecordingIOPort ? ioPort : null
-    await rec?.attach({
+    observer?.onRunAdmitted?.(agentRunId)
+    if (rec) await run.confirmTrace(() => rec.attach({
       agentId:   config.agentId,
       goal:      request.goal,
       input:     request.input,
       contextId,
       ...(previousRunId ? { previousRunId } : {}),
+      ...(resuming && restoredCheckpoint?.checkpointId ? { resumedFromCheckpointId: restoredCheckpoint.checkpointId } : {}),
       // #235: audit-only summary of the effective built-in set for this run.
       builtinTools: [...runtime.getEffectiveBuiltinTools()].sort(),
-    })
+    }))
 
     // #79：每 invoke 一条服务日志 wide event（边界汇总，设计 §5）。
     // turns/token 不在 AgentResult 上，token 已由 LoggingGateway 按调用记录。
     const invokeLog = this.log.child({ mod: 'runtime', runId: agentRunId, contextId })
     const invokeStartedAt = Date.now()
+    let result: AgentResult
     try {
-      const result = await runtime.run(request.input)
-      await rec?.detach(completedPayload(result))
-      invokeLog.info({ agentId: config.agentId, durationMs: Date.now() - invokeStartedAt, status: result.status }, 'invoke completed')
-      return result
+      result = await runtime.run(request.input)
     } catch (err) {
-      await rec?.detach({ status: 'error', error: err instanceof Error ? err.message : String(err) })
+      if (rec) await run.confirmTrace(() => rec.detach({ status: 'error', error: err instanceof Error ? err.message : String(err) }))
       invokeLog.error({ agentId: config.agentId, durationMs: Date.now() - invokeStartedAt, err }, 'invoke failed')
       throw err
     }
+    if (rec) await run.confirmTrace(() => rec.detach(completedPayload(result)))
+    invokeLog.info({ agentId: config.agentId, durationMs: Date.now() - invokeStartedAt, status: result.status }, 'invoke completed')
+    return result
   }
 
-  /**
-   * Resume execution from a saved checkpoint.
-   */
-  async resume(
-    checkpointId: string,
-    agentId: string,
-    goal: string,
-    input: string,
-    opts?: { onModelEvent?: (e: ModelEvent) => void; control?: RunControlOptions },
-  ): Promise<AgentResult> {
-    if (opts?.control) resolveIOInvocationControl(opts.control)
-    const config = this.agents.get(agentId)
-    if (!config) {
-      throw new Error(`Agent not found: "${agentId}". Call registerAgent() or loadAgentFile() first.`)
+  private async readReference(ref?: CheckpointReference): Promise<AgentCheckpoint | null> {
+    if (!ref) return null
+    let checkpoint: AgentCheckpoint | null = null
+    if ('legacyKey' in ref) {
+      checkpoint = await this.stateStore.get(ref.legacyKey) as AgentCheckpoint | null
+    } else if (this.eventStore) {
+      const events = await this.eventStore.readByRunId(ref.runId)
+      checkpoint = 'eventId' in ref
+        ? checkpointFromEvents(events.filter(e => e.id === ref.eventId))
+        : checkpointFromEvents(events, ref.checkpointId)
+    }
+    if (!checkpoint) throw sessionError('SESSION_STATE_UNKNOWN', `Published checkpoint for run ${ref.runId} is unavailable`)
+    return checkpoint
+  }
+
+  private async legacyReference(contextId: string): Promise<CheckpointReference | undefined> {
+    const runId = await this.stateStore.get(`context:${contextId}:checkpoint-run:latest`) as string | undefined
+    if (runId && this.eventStore) {
+      const selected = (await this.eventStore.readByRunId(runId)).reverse().find(e => e.type === 'agent.checkpoint')
+      if (selected) {
+        const cp = checkpointFromEvents([selected])
+        return cp?.checkpointId ? { runId, checkpointId: cp.checkpointId } : { runId, eventId: selected.id }
+      }
+    }
+    const legacyKey = `context:${contextId}:checkpoint:latest`
+    const checkpoint = await this.stateStore.get(legacyKey) as AgentCheckpoint | undefined
+    if (checkpoint) return { runId: checkpoint.meta.agentRunId, legacyKey }
+    return undefined
+  }
+
+  private async publishedReference(contextId: string): Promise<CheckpointReference | undefined> {
+    return await this.sessions.isReady() ? (await this.sessions.read(contextId))?.latest : this.legacyReference(contextId)
+  }
+
+  /** Offline only: the host must stop legacy writers before switching domains. */
+  async migrateSessions(options: { confirmedStopped: boolean; opaqueTraceVerified?: boolean }): Promise<{ migrated: boolean }> {
+    if (options.confirmedStopped !== true) throw sessionError('SESSION_MIGRATION_REQUIRED', 'Stop all legacy writers before migrating')
+    if (!await this.sessions.beginMigration()) return { migrated: false }
+    const events = this.eventStore
+    if (events && !events.listRunIds && !options.opaqueTraceVerified) {
+      throw sessionError('SESSION_MIGRATION_REQUIRED', 'The host must verify the unenumerable legacy event domain offline')
+    }
+    if (events?.listRunIds) {
+      for (const runId of await events.listRunIds()) {
+        const trace = await events.readByRunId(runId)
+        const starts = trace.filter(event => event.type === 'agent.run.started')
+        const terminals = trace.filter(event => event.type === 'agent.run.completed')
+        // Original v1 could import the identical events more than once.
+        const byId = new Map<string, Event>()
+        for (const event of trace) {
+          const prior = byId.get(event.id)
+          if (prior) isNewEvent([prior], event)
+          else byId.set(event.id, event)
+        }
+        const start = starts[0]
+        const payload = start?.payload as AgentRunStartedPayload | undefined
+        if (!start || !payload?.contextId || starts.some(e => e.id !== start.id) || terminals.some(e => e.id !== terminals[0]?.id)
+          || trace.some(e => e.runId !== runId)) {
+          throw sessionError('SESSION_MIGRATION_REQUIRED', `Verify ambiguous legacy trace ${runId} before switching`)
+        }
+        if (!payload.parentId && !terminals.length) {
+          if (!isManagedRunEventStore(events)) {
+            throw sessionError('SESSION_EVENT_STORE_UNSUPPORTED', `Cannot reconcile legacy trace ${runId} atomically`)
+          }
+          await events.appendManagedTerminal(abandonedEvent(runId, `migration:${start.id}`, start.timestamp), start.id)
+        }
+        if (!payload.parentId && isCrashSafeEventStore(events)) await events.confirmRunDurable(runId)
+      }
     }
 
-    // #73: resolve the resume state from the event log (source of truth). The
-    // checkpointId key identifies a run (directly, or via the context routing
-    // pointer); project the checkpoint from that run's agent.checkpoint event.
-    // Fall back to a stateStore blob under the key (legacy / manually-seeded).
-    const checkpoint = await this.resolveCheckpoint(checkpointId)
-    if (!checkpoint) {
-      throw Object.assign(new Error(`Checkpoint not found: "${checkpointId}"`), { code: 'CHECKPOINT_NOT_FOUND' })
+    const contexts = new Set<string>()
+    for (const { key } of await this.sessions.legacyKeys()) {
+      const match = /^context:(.+):(?:checkpoint-run|checkpoint):latest$/.exec(key)
+      if (match) contexts.add(match[1]!)
     }
-
-    const gateway = this.resolveGateway(config)
-    const contextId = checkpoint.meta.contextId ?? uuid()
-    const agentRunId = uuid()
-    const runtimeConfig = { ...config, model: this.resolveModel(config) }
-    const childRecorderFactory = this.trajectoryStore
-      ? (childConfig: AgentConfig, childContextId: string, childTraceId: string) =>
-        this.trajectoryStore!.makeRecorder({
-          agentRunId,
-          contextId: childContextId,
-          agentId: childConfig.agentId,
-          traceId: childTraceId,
-          resolvedManifest: this.buildResolvedManifest(childConfig),
-        })
-      : undefined
-
-    const recorder = this.trajectoryStore
-      ? this.trajectoryStore.makeRecorder({
-        agentRunId,
-        contextId,
-        agentId: config.agentId,
-        traceId: checkpoint.meta.traceId || undefined,
-        resolvedManifest: this.buildResolvedManifest(config),
-      })
-      : new InMemoryRecorder(checkpoint.meta.traceId || undefined, config.agentId)
-
-    const makeChildPort = this.buildMakeChildPort()
-    const causalCursor = new CausalCursor()
-
-    const ioPort = this.wrapIOPort(gateway, agentRunId, causalCursor, this.trustedProviderFamily(config))
-    const runtime = new AgentRunExecutor({
-      config: runtimeConfig,
-      goal,
-      input,
-      agentRunId,
-      contextId,
-      stateStore: this.stateStore,
-      recorder,
-      ioPort,
-      previousRunId: checkpoint.meta.agentRunId,
-      ...(opts?.control ? { control: opts.control } : {}),
-      eventStore:      this.eventStore ?? undefined,
-      traceObjectStore: this.traceObjectStore ?? undefined,
-      extraTools:      this.extraTools,
-      subAgentConfigs: this.agents,
-      childRecorderFactory,
-      makeChildPort,
-      causalCursor,
-      ...(opts?.onModelEvent ? { onModelEvent: opts.onModelEvent } : {}),
-    })
-
-    await runtime.loadCheckpoint(checkpoint)
-
-    const rec = ioPort instanceof RecordingIOPort ? ioPort : null
-    await rec?.attach({
-      agentId: config.agentId, goal, input, contextId,
-      previousRunId: checkpoint.meta.agentRunId,
-      resumedFromCheckpointId: checkpoint.checkpointId,
-      builtinTools: [...runtime.getEffectiveBuiltinTools()].sort(),
-    })
-    try {
-      const result = await runtime.run(input)
-      await rec?.detach(completedPayload(result))
-      return result
-    } catch (err) {
-      await rec?.detach({ status: 'error', error: err instanceof Error ? err.message : String(err) })
-      throw err
+    for (const contextId of contexts) {
+      const latest = await this.legacyReference(contextId)
+      if (!latest) throw sessionError('SESSION_MIGRATION_REQUIRED', `Verify the missing legacy checkpoint for session ${contextId}`)
+      await this.sessions.migrateReference(contextId, latest)
     }
+    await this.sessions.finishMigration()
+    return { migrated: true }
+  }
+
+  /** Trusted host only. The host attests to stop and checks external effects. */
+  async reconcileSession(target: SessionOperationTarget & { actor: string; reason: string; confirmedStopped: boolean }): Promise<{
+    status: 'released' | 'already_released' | 'operation_mismatch' | 'insufficient_evidence'
+    audit?: RecoveryAudit
+  }> {
+    if (target.confirmedStopped !== true || !target.actor?.trim() || !target.reason?.trim()) {
+      return { status: 'insufficient_evidence' }
+    }
+    const recovery = await this.sessions.beginRecovery(target, target.actor, target.reason)
+    if (!recovery) return { status: 'operation_mismatch' }
+    const { operation, audit } = recovery
+    if (!operation) return { status: 'already_released', audit }
+    let terminal: NonNullable<RecoveryAudit['terminal']> = 'not_recorded'
+    const { runId, startedEventId, terminalEventId } = operation
+    const events = this.eventStore
+    if (events && runId && startedEventId && terminalEventId && isManagedRunEventStore(events)
+      && (await events.readByRunId(runId)).some(e => e.id === startedEventId && e.type === 'agent.run.started')) {
+      const result = await events.appendManagedTerminal(abandonedEvent(runId, terminalEventId, audit.requestedAt), startedEventId)
+      if (result !== 'no_started') {
+        const saved = (await events.readByRunId(runId)).find(e => e.id === terminalEventId && e.type === 'agent.run.completed')
+        if (!saved) throw sessionError('SESSION_STATE_UNKNOWN', 'Cannot confirm the recovered terminal event')
+        terminal = (saved.payload as { error?: { code?: string } }).error?.code === 'RUN_ABANDONED' ? 'abandoned' : 'existing'
+        if (isCrashSafeEventStore(events)) await events.confirmRunDurable(runId)
+      }
+    }
+    const status = await this.sessions.completeRecovery(target, terminal)
+    return status === 'operation_mismatch' ? { status } : { status, audit: await this.sessions.getRecoveryAudit(target) }
   }
 
   /**
    * #73: resolve a checkpoint from the event log (single source of truth) for a
-   * checkpointId key. The key identifies a run either directly (a
-   * `…:run:<runId>:checkpoint…` key) or via the `context:<id>:checkpoint:latest`
-   * convention (resolved through the context→runId routing pointer). Falls back
-   * to a stateStore blob stored under the key (legacy or test-seeded).
+   * checkpointId key. Context aliases are handled by admission; exact IDs do
+   * not consult the latest pointer. Retain the old run and blob key formats.
    */
-  private async resolveCheckpoint(checkpointId: string): Promise<AgentCheckpoint | null> {
+  private async resolveCheckpoint(checkpointId: string, legacyRunId?: string): Promise<AgentCheckpoint | null> {
     if (checkpointId.startsWith('checkpoint:v1:')) {
       const match = /^checkpoint:v1:([^:]+):([^:]+)$/.exec(checkpointId)
       if (!match || !this.eventStore) return null
@@ -635,19 +710,10 @@ export class Milkie {
       if (!runId || runId.includes('/') || runId.includes('\\') || runId.includes('\0') || runId === '.' || runId === '..') return null
       return checkpointFromEvents(await this.eventStore.readByRunId(runId), checkpointId)
     }
-    if (this.eventStore) {
-      let runId: string | undefined
-      const ctxMatch = checkpointId.match(/^context:(.+):checkpoint(?::latest)?$/)
-      const runMatch = checkpointId.match(/:run:([^:]+):checkpoint/)
-      if (ctxMatch) {
-        runId = (await this.stateStore.get(`context:${ctxMatch[1]}:checkpoint-run:latest`) as string | undefined) ?? undefined
-      } else if (runMatch) {
-        runId = runMatch[1]
-      }
-      if (runId) {
-        const cp = checkpointFromEvents(await this.eventStore.readByRunId(runId))
-        if (cp) return cp
-      }
+    if (legacyRunId && this.eventStore) {
+      if (/[/\\\0]/.test(legacyRunId) || legacyRunId === '.' || legacyRunId === '..') return null
+      const cp = checkpointFromEvents(await this.eventStore.readByRunId(legacyRunId))
+      if (cp) return cp
     }
     return (await this.stateStore.get(checkpointId) as AgentCheckpoint | null) ?? null
   }
@@ -785,6 +851,7 @@ export class Milkie {
       agentRunId:      runId,
       parentId:        snapshot.parentId,
       previousRunId:   snapshot.previousRunId,
+      [nativeSession]: { replay: true },
       stateStore:      new MemoryStore(),  // ephemeral
       recorder,
       ioPort:          proxyPort,            // NOT wrapped — replay writes no events
@@ -854,31 +921,26 @@ export class Milkie {
     if (!this.eventStore) {
       throw new Error('Milkie has no eventStore; cannot export a portable session')
     }
-    const latestRunId = await this.stateStore.get(`context:${contextId}:checkpoint-run:latest`) as string | undefined
-    if (!latestRunId) {
+    const reference = await this.publishedReference(contextId)
+    if (!reference || 'legacyKey' in reference) {
       throw new Error(`No session to export for contextId "${contextId}"`)
     }
-
-    const events = await collectRunTree(this.eventStore, latestRunId)
-
-    // agentId: prefer the latest run's checkpoint meta, fall back to its
-    // agent.run.started event (a run-tree always has at least the root's lifecycle).
-    const latestRunEvents = events.filter(e => e.runId === latestRunId)
-    const cp = checkpointFromEvents(latestRunEvents)
-    const started = latestRunEvents.find(e => e.type === 'agent.run.started')
-    const agentId = cp?.meta.agentId
-      ?? (started?.payload as AgentRunStartedPayload | undefined)?.agentId
-      ?? ''
+    const latestRunId = reference.runId
+    const { checkpoint, latestCheckpointId, events, rootCheckpointTail } = projectPortableRunTree(
+      await collectRunTree(this.eventStore, latestRunId), reference,
+    )
 
     return {
       manifest: {
         schemaVersion: PORTABLE_SESSION_SCHEMA_VERSION,
         contextId,
-        agentId,
+        agentId: checkpoint.meta.agentId,
         latestRunId,
+        ...(latestCheckpointId ? { latestCheckpointId } : {}),
         exportedAt: Date.now(),
       },
       events,
+      ...(rootCheckpointTail ? { rootCheckpointTail } : {}),
       variables: await this.listContextVars(contextId),
     }
   }
@@ -896,45 +958,32 @@ export class Milkie {
     if (!this.eventStore) {
       throw new Error('Milkie has no eventStore; cannot import a portable session')
     }
-    if (session.manifest.schemaVersion !== PORTABLE_SESSION_SCHEMA_VERSION) {
-      throw new Error(
-        `Unsupported portable session schemaVersion ${session.manifest.schemaVersion}; ` +
-        `this build imports v${PORTABLE_SESSION_SCHEMA_VERSION}`)
+    const { contextId, reference, events, variables } = preparePortableSession(session)
+    const eventStore = this.eventStore
+    if (!isIdempotentEventStore(eventStore)) {
+      throw sessionError('SESSION_EVENT_STORE_UNSUPPORTED', 'Portable session import requires idempotent event append')
     }
-    const { contextId, latestRunId } = session.manifest
-    const checkpointRunKey = `context:${contextId}:checkpoint-run:latest`
-
-    // Fast-fail before appending copied events. The compare-and-set below is
-    // still required: a chat turn can finish while this import is appending.
-    if (options.expectedLatestRunId !== undefined) {
-      const current = await this.stateStore.get(checkpointRunKey)
-      if (current !== options.expectedLatestRunId) {
-        throw new SessionImportConflictError(contextId, options.expectedLatestRunId)
+    const { operation, latest } = await this.sessions.acquire(contextId, { kind: 'import', ...options })
+    const run = new SessionRun(this.sessions, operation, latest)
+    try {
+      for (const event of events) await eventStore.appendIfAbsent(event)
+      if (isCrashSafeEventStore(eventStore)) {
+        for (const runId of new Set(events.map(event => event.runId))) await eventStore.confirmRunDurable(runId)
       }
-    }
-
-    for (const event of session.events) {
-      await this.eventStore.append(event)
-    }
-    // Routing pointer: invoke() reads this to project the resume checkpoint from
-    // the event log (#73).
-    if (options.expectedLatestRunId !== undefined) {
-      const applied = await this.stateStore.compareAndSet(
-        checkpointRunKey,
-        options.expectedLatestRunId,
-        latestRunId,
-      )
-      if (!applied) {
-        throw new SessionImportConflictError(contextId, options.expectedLatestRunId)
+      await this.readReference(reference)
+      try {
+        const writes = Object.entries(variables).map(([name, value]) => ({ key: this.varKey(contextId, name), value }))
+        if (!await this.sessions.publish(operation, latest, reference, writes)) {
+          throw sessionError('SESSION_STATE_UNKNOWN', 'Cannot confirm portable session publication')
+        }
+      } catch (err) {
+        run.retain()
+        throw err
       }
-    } else {
-      await this.stateStore.set(checkpointRunKey, latestRunId)
+      return { contextId }
+    } finally {
+      await run.finish()
     }
-
-    for (const [name, value] of Object.entries(session.variables)) {
-      await this.setContextVar(contextId, name, value)
-    }
-    return { contextId }
   }
 
   /**
@@ -945,7 +994,7 @@ export class Milkie {
    * projections. Throws when the context has no runs.
    *
    * The session's runs are enumerated from the event log itself: start at the
-   * latest run (`checkpoint-run:latest`) and walk backwards via each run's
+   * latest published run and walk backwards via each run's
    * `agent.run.started.previousRunId`. This needs no separate, non-atomic
    * by-context index, so it survives export/import (the latest pointer is the only
    * thing import must set, which it already does) and has no concurrent-append
@@ -956,7 +1005,7 @@ export class Milkie {
     if (!this.eventStore) {
       throw new Error('Milkie has no eventStore; cannot read session history')
     }
-    const latest = await this.stateStore.get(`context:${contextId}:checkpoint-run:latest`) as string | undefined
+    const latest = (await this.publishedReference(contextId))?.runId
     if (!latest) {
       throw new Error(`No session for contextId "${contextId}"`)
     }
@@ -983,13 +1032,15 @@ export class Milkie {
   }
 
   async interrupt(contextId: string): Promise<void> {
-    await this.stateStore.set(`context:${contextId}:interrupt`, true)
-    const children = await this.stateStore.get(`context:${contextId}:children`) as ChildAgentRecord[] | undefined
-    for (const child of children ?? []) {
-      if (child.status === 'running' && child.contextId) {
-        await this.stateStore.set(`context:${child.contextId}:interrupt`, true)
-      }
-    }
+    await this.requestInterrupt(contextId)
+  }
+
+  async requestInterrupt(contextId: string): Promise<'signaled' | 'no_active_run'> {
+    return this.sessions.requestInterrupt(contextId)
+  }
+
+  async interruptRun(contextId: string, runId: string, options?: { operationId?: string }): Promise<'signaled' | 'no_active_run'> {
+    return this.sessions.requestInterrupt(contextId, { runId, operationId: options?.operationId })
   }
 
   /**
@@ -1000,17 +1051,21 @@ export class Milkie {
    * context is not paused (`paused` ⇔ FSM stopped in the reserved `paused` state).
    */
   async getContextState(contextId: string): Promise<ContextRunState> {
-    const interruptSignaled = (await this.stateStore.get(`context:${contextId}:interrupt`)) === true
-    const checkpoint = await this.resolveCheckpoint(`context:${contextId}:checkpoint:latest`)
+    const state = await this.sessions.read(contextId)
+    const activeOperation = this.sessions.active(state)
+    const latestCheckpoint = state?.latest
+    const interruptSignaled = activeOperation?.interruptRequested === true
+    const checkpoint = await this.readReference(state || await this.sessions.isReady() ? latestCheckpoint : await this.legacyReference(contextId))
+    const views = { contextId, interruptSignaled, ...(activeOperation && { activeOperation }), ...(latestCheckpoint && { latestCheckpoint }) }
     if (!checkpoint) {
-      return { contextId, exists: false, paused: false, resumable: false, currentState: null, interruptSignaled }
+      return { ...views, exists: false, paused: false, resumable: false, currentState: null }
     }
     // #175 §8/D7: read lifecycle via the v1/v2 seam, not checkpoint.fsm. Keep the
     // external `currentState: 'paused'` string for a suspended context (the
     // documented resumable signal) so this surface is stable across v1/v2.
     const lc = readCheckpointLifecycle(checkpoint)
     const currentState = lc.suspended ? 'paused' : lc.status
-    return { contextId, exists: true, paused: lc.suspended, resumable: lc.suspended, currentState, interruptSignaled }
+    return { ...views, exists: true, paused: lc.suspended, resumable: lc.suspended, currentState }
   }
 
   // ---- #83: session context variables (key contract: context:{id}:var:{name}) ----

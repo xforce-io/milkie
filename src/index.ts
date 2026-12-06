@@ -68,8 +68,8 @@ export { MemoryTraceObjectStore, FileTraceObjectStore } from './trace/TraceObjec
 export { contextAt, contextBefore, getRegionAt, getRegionBefore } from './trace/RegionContextView.js'
 export type { ITraceObjectStore, ICrashSafeTraceObjectStore } from './trace/TraceObjectStore.js'
 export { isCrashSafeTraceObjectStore } from './trace/TraceObjectStore.js'
-export type { IEventStore, ICrashSafeEventStore } from './trace/EventStore.js'
-export { isCrashSafeEventStore } from './trace/EventStore.js'
+export type { IEventStore, ICrashSafeEventStore, IIdempotentEventStore, IManagedRunEventStore, TerminalAppendResult } from './trace/EventStore.js'
+export { isCrashSafeEventStore, isIdempotentEventStore, isManagedRunEventStore } from './trace/EventStore.js'
 export type { RegionContentRef, ContextFoldMode } from './trace/RegionContextView.js'
 
 // #227 / s-017: immutable task outcome finalization
@@ -198,6 +198,7 @@ export type { RecordedLlmFailureEnvelope, TrustedProviderFamily } from './trace/
 export { LLM_OUTCOME_SCHEMA_VERSION } from './trace/types.js'
 
 export type {
+  IAtomicSessionStore,
   IStateStore,
   AgentCheckpoint,
   AgentEvent,

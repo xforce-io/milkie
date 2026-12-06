@@ -102,4 +102,19 @@ describe('BroadcastingEventStore', () => {
     expect(await store.readByRunId('r1')).toHaveLength(2)
     expect(await store.readRange('r1', 1)).toHaveLength(1)
   })
+
+  it('only sends live traffic from the subscribed run, not imported events', async () => {
+    const store = new BroadcastingEventStore(new MemoryEventStore())
+    const received: string[] = []
+    const unsubscribe = store.subscribeRun('allowed', event => received.push(event.id))
+    await store.append(startedEvent('other', 'same-context'))
+    await store.append(startedEvent('allowed', 'same-context'))
+    const imported = llmEvent('allowed', 'imported')
+    expect(await store.appendIfAbsent!(imported)).toBe(true)
+    expect(await store.appendIfAbsent!(imported)).toBe(false)
+    unsubscribe()
+    await store.append(llmEvent('allowed', 'after-close'))
+    expect(received).toEqual(['allowed-start'])
+    expect((await store.readByRunId('allowed')).map(event => event.id)).toEqual(['allowed-start', 'imported', 'after-close'])
+  })
 })

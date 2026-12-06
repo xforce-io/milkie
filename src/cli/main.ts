@@ -1,13 +1,13 @@
 import { Command, Option } from 'commander'
 import fs from 'fs'
 import path from 'path'
+import { hostname, userInfo } from 'node:os'
 import { Milkie } from '../runtime/Milkie.js'
 import { JsonlEventStore } from '../trace/JsonlEventStore.js'
 import { FileTraceObjectStore } from '../trace/TraceObjectStore.js'
 import { regionReuseCounts } from '../trace/RegionContextView.js'
 import { SQLiteStore } from '../store/SQLiteStore.js'
 import { MemoryStore } from '../store/MemoryStore.js'
-import { checkpointFromEvents } from '../trace/diagnostics/checkpointFromEvents.js'
 import { serveMain } from './serve.js'
 import type { AgentResult } from '../types/common.js'
 
@@ -81,7 +81,7 @@ function resolveTraceDir(dataDir: string | undefined): string {
  * (interrupt / resume survive across CLI processes), JsonlEventStore on
  * `.milkie/runs/`, and manifest auto-loaded.
  */
-async function buildCliMilkie(): Promise<{ milkie: Milkie, milkieDir: string, stateStore: SQLiteStore, eventStore: JsonlEventStore }> {
+async function buildCliMilkie(): Promise<{ milkie: Milkie, stateStore: SQLiteStore }> {
   const milkieDir = findMilkieDir(process.cwd())
   if (!milkieDir) {
     throw new Error('no .milkie/ directory found upward from cwd')
@@ -91,8 +91,29 @@ async function buildCliMilkie(): Promise<{ milkie: Milkie, milkieDir: string, st
   const eventStore = new JsonlEventStore(path.join(milkieDir, 'runs'))
   const traceObjectStore = new FileTraceObjectStore(path.join(milkieDir, 'objects'))
   const milkie = new Milkie({ stateStore, eventStore, traceObjectStore })
-  await milkie.loadManifest(path.join(milkieDir, 'agents.json'))
-  return { milkie, milkieDir, stateStore, eventStore }
+  try {
+    await milkie.loadManifest(path.join(milkieDir, 'agents.json'))
+    return { milkie, stateStore }
+  } catch (err) {
+    stateStore.close()
+    throw err
+  }
+}
+
+async function withSessionData<T>(dataDir: string, action: (milkie: Milkie) => Promise<T>, allowEmpty = false): Promise<T> {
+  const statePath = path.join(dataDir, 'state.sqlite')
+  const existing = fs.statSync(statePath, { throwIfNoEntry: false })
+  if (!existing && allowEmpty) return action(new Milkie({ stateStore: new MemoryStore() }))
+  if (!existing?.isFile()) {
+    throw new Error(`No existing state.sqlite in "${dataDir}"`)
+  }
+  const stateStore = new SQLiteStore({ path: statePath })
+  await stateStore.init()
+  try {
+    return await action(new Milkie({ stateStore, eventStore: new JsonlEventStore(path.join(dataDir, 'runs')) }))
+  } finally {
+    stateStore.close()
+  }
 }
 
 export interface MainResult {
@@ -161,39 +182,70 @@ export async function main(argv: string[]): Promise<MainResult> {
     .action(async (agentId: string, opts: { input?: string, inputFile?: string, goal?: string, contextId?: string }) => {
       const input = opts.input ?? (opts.inputFile ? fs.readFileSync(opts.inputFile, 'utf-8') : '')
       const goal  = opts.goal  ?? input
-      const { milkie } = await buildCliMilkie()
-      const result = await milkie.invoke({
-        agentId,
-        goal,
-        input,
-        contextId: opts.contextId,
-      })
-      exitCode = emitAgentResult(result, stdout, stderr)
+      const { milkie, stateStore } = await buildCliMilkie()
+      try {
+        const result = await milkie.invoke({ agentId, goal, input, contextId: opts.contextId })
+        exitCode = emitAgentResult(result, stdout, stderr)
+      } finally {
+        stateStore.close()
+      }
     })
 
   agent
     .command('resume <contextId>')
     .description('Resume a paused agent from its latest checkpoint')
     .action(async (contextId: string) => {
-      const { milkie, stateStore, eventStore } = await buildCliMilkie()
-      const cpKey = `context:${contextId}:checkpoint:latest`
-      // #73: resume state lives in the event log; resolve via context→runId pointer.
-      const runId = await stateStore.get(`context:${contextId}:checkpoint-run:latest`) as string | undefined
-      const checkpoint = runId ? checkpointFromEvents(await eventStore.readByRunId(runId)) : null
-      if (!checkpoint) {
-        throw new Error(`no checkpoint found for contextId "${contextId}"`)
+      const { milkie, stateStore } = await buildCliMilkie()
+      try {
+        const result = await milkie.resumeContext(contextId)
+        exitCode = emitAgentResult(result, stdout, stderr)
+      } finally {
+        stateStore.close()
       }
-      const result = await milkie.resume(cpKey, checkpoint.meta.agentId, checkpoint.goal, '')
-      exitCode = emitAgentResult(result, stdout, stderr, contextId)
     })
 
   agent
     .command('interrupt <contextId>')
     .description('Signal a running agent to pause at its next turn boundary')
-    .action(async (contextId: string) => {
-      const { milkie } = await buildCliMilkie()
-      await milkie.interrupt(contextId)
-      stdout.push(JSON.stringify({ contextId, status: 'interrupt-signaled' }) + '\n')
+    .option('--run-id <id>', 'interrupt only this run')
+    .option('--operation-id <id>', 'required for reusable run IDs')
+    .option('--data-dir <path>', 'existing SQLite data directory; defaults to .milkie')
+    .action(async (contextId: string, opts: { runId?: string; operationId?: string; dataDir?: string }) => {
+      if (opts.operationId && !opts.runId) throw new Error('--operation-id requires --run-id')
+      const result = await withSessionData(resolveTraceDir(opts.dataDir), milkie => opts.runId
+        ? milkie.interruptRun(contextId, opts.runId, { operationId: opts.operationId }) : milkie.requestInterrupt(contextId), !opts.dataDir)
+      stdout.push(JSON.stringify({ contextId, status: result === 'signaled' ? 'interrupt-signaled' : 'no-active-run' }) + '\n')
+    })
+
+  agent.command('state <contextId>')
+    .description('Show the active operation and latest checkpoint of a session')
+    .option('--data-dir <path>', 'existing SQLite data directory; defaults to .milkie')
+    .action(async (contextId: string, opts: { dataDir?: string }) => {
+      const state = await withSessionData(resolveTraceDir(opts.dataDir), milkie => milkie.getContextState(contextId), !opts.dataDir)
+      stdout.push(JSON.stringify(state) + '\n')
+    })
+
+  agent.command('migrate-sessions')
+    .description('Migrate an existing SQLite session data domain after stopping all old writers and backing up the domain')
+    .requiredOption('--data-dir <path>', 'existing SQLite data directory')
+    .action(async (opts: { dataDir: string }) => {
+      const result = await withSessionData(path.resolve(opts.dataDir), milkie => milkie.migrateSessions({ confirmedStopped: true }))
+      stdout.push(JSON.stringify(result) + '\n')
+    })
+
+  agent.command('reconcile <contextId>')
+    .description('Release a single stopped session operation after verifying the original execution and its effects')
+    .requiredOption('--data-dir <path>', 'existing SQLite data directory')
+    .requiredOption('--operation-id <id>', 'the exact operation that has stopped')
+    .requiredOption('--reason <reason>', 'stop evidence and external effects checked (no credentials)')
+    .option('--confirmed-stopped', 'attest that the original execution has stopped')
+    .action(async (contextId: string, opts: { dataDir: string; operationId: string; reason: string; confirmedStopped?: boolean }) => {
+      const result = await withSessionData(path.resolve(opts.dataDir), milkie => milkie.reconcileSession({
+        contextId, operationId: opts.operationId, reason: opts.reason, confirmedStopped: opts.confirmedStopped === true,
+        actor: `${userInfo().username}@${hostname()}`,
+      }))
+      stdout.push(JSON.stringify(result) + '\n')
+      if (result.status !== 'released' && result.status !== 'already_released') exitCode = 1
     })
 
   const trace = program.command('trace')
@@ -362,7 +414,9 @@ export async function main(argv: string[]): Promise<MainResult> {
       exitCode = (err as { exitCode: number }).exitCode
     } else {
       const msg = err instanceof Error ? err.message : String(err)
-      stderr.push(JSON.stringify({ error: { code: 'CLI_ERROR', message: msg } }) + '\n')
+      const causeCode = (err as { code?: string } | null)?.code
+      const code = causeCode && /^(?:CONTEXT_BUSY|CHECKPOINT_NOT_FOUND|INTERRUPT_TARGET_INCOMPLETE|SESSION_[A-Z_]+)$/.test(causeCode) ? causeCode : 'CLI_ERROR'
+      stderr.push(JSON.stringify({ error: { code, message: msg } }) + '\n')
       exitCode = 1
     }
   }

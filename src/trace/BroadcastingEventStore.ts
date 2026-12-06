@@ -1,5 +1,5 @@
-import type { ICrashSafeEventStore, IEventStore } from './EventStore.js'
-import { isCrashSafeEventStore } from './EventStore.js'
+import type { ICrashSafeEventStore, IEventStore, IIdempotentEventStore, IManagedRunEventStore } from './EventStore.js'
+import { isCrashSafeEventStore, isIdempotentEventStore, isManagedRunEventStore } from './EventStore.js'
 import type { Event } from './types.js'
 
 type Subscriber = (event: Event) => void
@@ -23,11 +23,25 @@ type Subscriber = (event: Event) => void
  */
 export class BroadcastingEventStore implements IEventStore {
   private readonly subscribers: Map<string, Set<Subscriber>> = new Map()
+  private readonly runSubscribers: Map<string, Set<Subscriber>> = new Map()
   private readonly contextIdByRunId: Map<string, string> = new Map()
   private readonly crashSafeInner: ICrashSafeEventStore | null
+  readonly appendIfAbsent?: IIdempotentEventStore['appendIfAbsent']
+  readonly appendManagedTerminal?: IManagedRunEventStore['appendManagedTerminal']
+  readonly listRunIds?: NonNullable<IEventStore['listRunIds']>
 
   constructor(private readonly inner: IEventStore) {
     this.crashSafeInner = isCrashSafeEventStore(inner) ? inner : null
+    this.listRunIds = inner.listRunIds?.bind(inner)
+    // Preparation and recovery writes are not live execution progress.
+    if (isIdempotentEventStore(inner)) this.appendIfAbsent = inner.appendIfAbsent.bind(inner)
+    if (isManagedRunEventStore(inner)) {
+      this.appendManagedTerminal = async (event, startedId, options) => {
+        const result = await inner.appendManagedTerminal(event, startedId, options)
+        if (result === 'appended' && options?.live) await this.broadcast(event)
+        return result
+      }
+    }
   }
 
   /** Present only when the inner store is crash-safe — enables finalization durability. */
@@ -37,16 +51,22 @@ export class BroadcastingEventStore implements IEventStore {
 
   async append(event: Event): Promise<void> {
     await this.inner.append(event)
+    await this.broadcast(event)
+  }
 
+  private async broadcast(event: Event): Promise<void> {
     if (event.type === 'agent.run.started') {
       const payload = event.payload as { contextId: string }
       this.contextIdByRunId.set(event.runId, payload.contextId)
     }
 
-    const contextId = await this.contextIdFor(event.runId)
-    if (contextId) {
-      const subs = this.subscribers.get(contextId)
-      if (subs) for (const cb of subs) cb(event)
+    const runSubscribers = this.runSubscribers.get(event.runId)
+    if (runSubscribers) for (const cb of runSubscribers) cb(event)
+
+    if (this.subscribers.size > 0) {
+      const contextId = await this.contextIdFor(event.runId)
+      const subscribers = contextId ? this.subscribers.get(contextId) : undefined
+      if (subscribers) for (const cb of subscribers) cb(event)
     }
   }
 
@@ -96,12 +116,23 @@ export class BroadcastingEventStore implements IEventStore {
    * Returns an unsubscribe function. Caller must invoke it on stream close.
    */
   subscribe(contextId: string, cb: Subscriber): () => void {
-    let set = this.subscribers.get(contextId)
+    return this.addSubscriber(this.subscribers, contextId, cb)
+  }
+
+  subscribeRun(runId: string, cb: Subscriber): () => void {
+    return this.addSubscriber(this.runSubscribers, runId, cb)
+  }
+
+  private addSubscriber(subscriptions: Map<string, Set<Subscriber>>, id: string, cb: Subscriber): () => void {
+    let set = subscriptions.get(id)
     if (!set) {
       set = new Set()
-      this.subscribers.set(contextId, set)
+      subscriptions.set(id, set)
     }
     set.add(cb)
-    return () => { set!.delete(cb) }
+    return () => {
+      set.delete(cb)
+      if (set.size === 0 && subscriptions.get(id) === set) subscriptions.delete(id)
+    }
   }
 }

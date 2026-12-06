@@ -24,6 +24,7 @@
 | 正常 | 确定性模型先调用工具登记产物，再返回最终文本；核对 SDK、CLI 和持久化结束记录 | model_stop 可读；已登记 artifacts 可定位；invoke 的交付清单覆盖 Agent 默认。 |
 | 预算/取消 | 分别触发 max_iterations、deadline、AbortSignal；令 finalize 钩子失败 | 停止新增调度；区分 budget_exhausted/deadline/cancelled；钩子失败不改写预算原因。 |
 | 不完整/错误 | 缺必选交付物；另让模型连接失败 | 缺必选项标记 partial；runtime_error 与预算耗尽可区分；不自动判定任务成功。 |
+| #285 S1.A1 / S1.A2 | 用模型或工具屏障驱动 SDK、低层执行器、共享 SQLite 的两个 CLI 和共享 Redis 的两个 SDK 进程 | 同 context 只准入一次，失败方 `CONTEXT_BUSY` 且不调用模型/工具；不同 context 可以同时执行。Redis 需使用 [14 持久化](14-persistence.md) 的临时服务。 |
 | #286 S1.A1 / S1.A2 | 从[英](../../../../docs/en/guide.md#agentrunexecutor)或[中](../../../../docs/zh/guide.md#agentrunexecutor) SDK 参考走到[架构说明](../../../../ARCHITECTURE.md#agent-runtime)，对照上面的源码 | 标准名来自包根；能区分会话准入、Agent Loop、checkpoint 发布，未引入新的并发准入。 |
 | #286 S2.A1 | `npm run test:package`：打包、安装，在临时消费者中编译包根和原模块导入并运行产物 | 类型可互用；构造器严格相同，双向 `instanceof` 通过，保留旧反射名称。 |
 | #286 S2.A2 | 同一消费者用确定性模型响应从新旧名分别执行成功与失败路径 | 成功输出、checkpoint 事件和错误结果与既有契约一致；无需真实模型或凭据。 |

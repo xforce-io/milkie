@@ -6,6 +6,8 @@ import { buildServeStores } from '../cli/serve'
 import { Milkie } from '../runtime/Milkie'
 import { BroadcastingEventStore } from '../trace/BroadcastingEventStore'
 import { MemoryStore } from '../store/MemoryStore'
+import { MemoryEventStore } from '../trace/MemoryEventStore'
+import { isCrashSafeEventStore } from '../trace/EventStore'
 import type { Event } from '../trace/types'
 import type { IModelGateway, ModelRequest, ModelResponse } from '../types/model'
 import type { AgentConfig } from '../types/agent'
@@ -85,11 +87,11 @@ describe('#130 buildServeStores — backend selection', () => {
     const re = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
     const events = await re.eventStore.readByRunId('run-1')
     expect(events[0]).toMatchObject({ runId: 'run-1', type: 'agent.run.started' })
-    expect(events[1]).toMatchObject({ runId: 'run-1', type: 'agent.run.completed', payload: { status: 'interrupted' } })
+    expect(events).toHaveLength(1)
     closeIfPossible(re.stateStore)
   })
 
-  it('reconciles an abandoned persisted run exactly once on restart', async () => {
+  it('only reconciles legacy abandoned runs during explicit offline migration', async () => {
     const runsDir = path.join(tmpDir, 'runs')
     fs.mkdirSync(runsDir, { recursive: true })
     const started: Event = {
@@ -107,6 +109,8 @@ describe('#130 buildServeStores — backend selection', () => {
     )
 
     const first = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
+    expect(await first.eventStore.readByRunId('run-abandoned')).toHaveLength(1)
+    expect(await new Milkie(first).migrateSessions({ confirmedStopped: true })).toEqual({ migrated: true })
     const firstEvents = await first.eventStore.readByRunId('run-abandoned')
     expect(firstEvents.filter(event => event.type === 'agent.run.completed')).toHaveLength(1)
     expect(firstEvents.at(-1)?.payload).toMatchObject({
@@ -119,6 +123,7 @@ describe('#130 buildServeStores — backend selection', () => {
     closeIfPossible(first.stateStore)
 
     const second = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
+    expect(await new Milkie(second).migrateSessions({ confirmedStopped: true })).toEqual({ migrated: false })
     const secondEvents = await second.eventStore.readByRunId('run-abandoned')
     expect(secondEvents.filter(event => event.type === 'agent.run.completed')).toHaveLength(1)
     closeIfPossible(second.stateStore)
@@ -126,6 +131,66 @@ describe('#130 buildServeStores — backend selection', () => {
 
   it('state-store=sqlite without data-dir is rejected', async () => {
     await expect(buildServeStores({ stateStore: 'sqlite' })).rejects.toThrow(/data-dir/)
+  })
+
+  it('keeps a published SQLite checkpoint and reuses an already-written terminal when its confirmation failed', async () => {
+    const { stateStore, eventStore } = await buildServeStores({ stateStore: 'sqlite', dataDir: tmpDir })
+    if (!isCrashSafeEventStore(eventStore)) throw Error('Test requires durable events')
+    const confirm = eventStore.confirmRunDurable.bind(eventStore)
+    let failConfirmation = true
+    jest.spyOn(eventStore, 'confirmRunDurable').mockImplementation(async runId => {
+      await confirm(runId)
+      if (failConfirmation && (await eventStore.readByRunId(runId)).some(e => e.type === 'agent.run.completed')) {
+        failConfirmation = false
+        throw Error('lost terminal acknowledgment')
+      }
+    })
+    const milkie = new Milkie({ stateStore, eventStore, gateway: multiTurnRecorder(), tools: [factWriter()] })
+    milkie.registerAgent(recorderAgent)
+    const request = { contextId: 'terminal-ack', agentId: 'recorder', goal: 'go', input: 'remember' }
+    try {
+      await expect(milkie.invoke(request)).rejects.toMatchObject({ code: 'SESSION_STATE_UNKNOWN' })
+      const blocked = await milkie.getContextState(request.contextId)
+      const { runId, operationId } = blocked.activeOperation!
+      expect(blocked.latestCheckpoint).toMatchObject({ runId })
+      await expect(milkie.invoke(request)).rejects.toMatchObject({ code: 'CONTEXT_BUSY' })
+      const reconcile = { contextId: request.contextId, operationId, actor: 'fixture', reason: 'invoke and local handlers settled', confirmedStopped: true }
+      expect(await milkie.reconcileSession(reconcile)).toMatchObject({ status: 'released', audit: { terminal: 'existing' } })
+      expect((await eventStore.readByRunId(runId!)).filter(e => e.type === 'agent.run.completed')).toEqual([
+        expect.objectContaining({ payload: expect.objectContaining({ status: 'completed' }) }),
+      ])
+      expect((await milkie.getContextState(request.contextId)).latestCheckpoint).toEqual(blocked.latestCheckpoint)
+    } finally { closeIfPossible(stateStore) }
+  })
+
+  it('requires real state atomicity and an explicit offline check for a legacy event backend', async () => {
+    const state = new MemoryStore()
+    const legacyState = {
+      get: state.get.bind(state), set: state.set.bind(state), delete: state.delete.bind(state),
+      exists: state.exists.bind(state), list: state.list.bind(state), compareAndSet: state.compareAndSet.bind(state),
+    }
+    const gateway = multiTurnRecorder()
+    const model = jest.spyOn(gateway, 'complete')
+    const legacy = new Milkie({ stateStore: legacyState, gateway })
+    legacy.registerAgent(recorderAgent)
+    const request = { contextId: 'legacy', agentId: 'recorder', goal: 'go', input: 'test' }
+    await expect(legacy.invoke(request)).rejects.toMatchObject({ code: 'SESSION_STORE_UNSUPPORTED' })
+    expect(model).not.toHaveBeenCalled()
+
+    const events = new MemoryEventStore()
+    const eventStore = {
+      append: events.append.bind(events), readByRunId: events.readByRunId.bind(events), readRange: events.readRange.bind(events),
+    }
+    const migrated = new Milkie({ stateStore: state, eventStore, gateway, tools: [factWriter()] })
+    migrated.registerAgent(recorderAgent)
+    await expect(migrated.invoke(request)).rejects.toMatchObject({ code: 'SESSION_MIGRATION_REQUIRED' })
+    await expect(migrated.migrateSessions({ confirmedStopped: true })).rejects.toMatchObject({ code: 'SESSION_MIGRATION_REQUIRED' })
+    await expect(migrated.invoke(request)).rejects.toMatchObject({ code: 'SESSION_MIGRATION_REQUIRED' })
+    expect(model).not.toHaveBeenCalled()
+    await expect(migrated.migrateSessions({ confirmedStopped: true, opaqueTraceVerified: true })).resolves.toEqual({ migrated: true })
+    expect((await migrated.invoke(request)).status).toBe('completed')
+    const bundle = await migrated.exportSession(request.contextId)
+    await expect(migrated.importSession(bundle)).rejects.toMatchObject({ code: 'SESSION_EVENT_STORE_UNSUPPORTED' })
   })
 
   it('an unknown backend fails fast instead of silently falling back to memory', async () => {

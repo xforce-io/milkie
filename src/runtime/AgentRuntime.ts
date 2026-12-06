@@ -79,11 +79,16 @@ import { completedPayload } from './resultEnvelope.js'
 import type { Region } from '../context/Region.js'
 import type { SkillLifecyclePayload, AgentRunStartedPayload, AgentRunCompletedPayload, LineageBuffer, ObjectType } from '../trace/types.js'
 import { modelErrorEnvelope } from '../gateway/ModelGatewayError.js'
+import { isCrashSafeEventStore } from '../trace/EventStore.js'
+import { checkpointFromEvents } from '../trace/diagnostics/checkpointFromEvents.js'
+import { sessionError } from './SessionCoordinator.js'
+import { nativeSession, SessionRun, sessionCoordinator } from './SessionRun.js'
 
 export type MakeChildPort = (
   childRunId:  string,
   childConfig: AgentConfig,
   start:       AgentRunStartedPayload,
+  eventIds?:   SessionRun['eventIds'],
 ) => Promise<{ port: IIOPort; finish: (c: AgentRunCompletedPayload) => Promise<void>; cursor?: CausalCursor }>
 
 export interface AgentRuntimeOptions {
@@ -150,6 +155,8 @@ export interface AgentRuntimeOptions {
   replayWmSnapshots?: unknown[]
   /** #257: recorded budget decisions replay request projection and pre-I/O rejection in order. */
   replayContextBudgetDecisions?: ContextBudgetReplayDecision[]
+  /** @internal */
+  [nativeSession]?: { run?: SessionRun; parent?: SessionRun; replay?: boolean }
 }
 
 export type ContextBudgetReplayDecision =
@@ -216,7 +223,10 @@ export class AgentRuntime {
   private readonly memory:      WorkingMemory
   private readonly factory:     AgentFactory
 
-  private eventQueue:    Array<{ type: string; payload: unknown }> = []
+  private sessionRun?: SessionRun
+  private admittedRun?: SessionRun
+  private readonly parentSessionRun?: SessionRun
+  private readonly replay: boolean
   private pendingSkillLoads: Array<SkillLoadRequest> = []
   private loadedSkills: Map<string, SkillLifecyclePayload> = new Map()
   private pendingTraceWrites: Promise<unknown>[] = []
@@ -253,6 +263,9 @@ export class AgentRuntime {
     this.stateStore      = opts.stateStore
     this.recorder        = opts.recorder
     this.eventStore      = opts.eventStore
+    this.admittedRun     = opts[nativeSession]?.run
+    this.parentSessionRun = opts[nativeSession]?.parent
+    this.replay          = opts[nativeSession]?.replay === true
     this.replayWmSnapshots = opts.replayWmSnapshots
     this.replayContextBudgetDecisions = opts.replayContextBudgetDecisions
     this.traceObjectStore = opts.traceObjectStore
@@ -292,7 +305,8 @@ export class AgentRuntime {
         eventStore:           this.eventStore,
         makeChildPort:        this.makeChildPort,
         parentBuiltinTools:   this.effectiveBuiltinTools,
-        parentRunControl:     this.runControl,
+        parentRunControl:     spawnOpts.parentRunControl ?? this.runControl,
+        [nativeSession]:       { ...spawnOpts[nativeSession], parent: this.sessionRun, replay: this.replay },
         // Child RunControlOptions (deadline/signal) inherit caller/parent opts;
         // never pass the resolved IO snapshot here — that is signal-only and
         // would drop deadlineAt from the child's RunControl.create input.
@@ -334,7 +348,7 @@ export class AgentRuntime {
         },
         required: ['goal', 'input'],
       },
-      handler: async (rawInput: unknown, ctx: ToolContext) => {
+      handler: async (rawInput: unknown) => {
         const { goal, input: subInput } = rawInput as { goal: string; input: string }
         const subConfig = this.subAgentConfigs?.get(agentId)
         if (!subConfig) {
@@ -345,76 +359,113 @@ export class AgentRuntime {
         const childContextId = uuidv4()
         const taskId         = uuidv4()
         const childRunId     = uuidv4()
-
-        const childRecorder = this.childRecorderFactory?.(subConfig, childContextId, childTraceId) ?? this.recorder
-        const spawnSpan = this.recorder.startSpan('agent.spawn', {
-          childAgentId: agentId, taskId, turn: this.turnNumber, childTraceId, childContextId, childRunId,
-        })
-        await this.recordChild({ taskId, agentId, runId: childRunId, contextId: childContextId, status: 'running' })
-        this.emitAgentSpawned(childRunId, agentId, goal)
-
-        let childPort: IIOPort = this.ioPort
-        let finish: ((c: AgentRunCompletedPayload) => Promise<void>) | null = null
-        let childCursor: CausalCursor | undefined
+        const parent = this.sessionRun
+        let run: SessionRun | undefined
+        if (parent) {
+          const { operation, latest } = await parent.coordinator.acquire(childContextId, {
+            kind: 'run', runId: childRunId, parent: parent.operation, traced: !!this.makeChildPort,
+          })
+          run = new SessionRun(parent.coordinator, operation, latest)
+        }
+        const identity = {
+          taskId, agentId, runId: childRunId, contextId: childContextId,
+          ...(run && { operationId: run.operation.operationId, parentOperationId: parent?.operation.operationId }),
+        }
 
         try {
-          if (this.makeChildPort) {
-            const childEffective = resolveEffectiveBuiltinTools(subConfig, this.effectiveBuiltinTools)
-            const built = await this.makeChildPort(childRunId, subConfig, {
-              agentId, goal, input: subInput, contextId: childContextId, parentId: this.agentRunId,
-              builtinTools: [...childEffective].sort(),
-            })
-            childPort   = built.port
-            finish      = built.finish
-            childCursor = built.cursor   // #30: child run gets its own cursor (parent/child isolated)
-          }
-          const result = await ctx.agentFactory.spawn({
-            config:        subConfig,
-            goal,
-            input:         subInput,
-            contextId:     childContextId,
-            agentRunId:    childRunId,
-            stateStore:    this.stateStore,
-            recorder:      childRecorder,
-            ioPort:        childPort,
-            causalCursor:  childCursor,
-            extraTools:    this.extraTools,
-            eventStore:    this.eventStore,
-            makeChildPort: this.makeChildPort,
-            parentBuiltinTools: this.effectiveBuiltinTools,
-            parentRunControl:   this.runControl,
-            control:            this.controlOpts,
-          })
-          const terminal = completedPayload(result)
-          await finish?.(terminal)
-
-          await this.recordChild({
-            taskId, agentId, runId: childRunId, contextId: childContextId,
-            ...terminal,
-            status: result.status === 'interrupted' ? 'interrupted' : result.status === 'completed' ? 'success' : 'error',
-          })
-          this.recorder.recordEvent(spawnSpan, 'agent.spawn.complete', { resultStatus: result.status })
-          this.emitAgentReturned(childRunId, terminal)
-          spawnSpan.attributes['resultStatus']   = result.status
-          spawnSpan.attributes['childTraceId']   = childTraceId
-          spawnSpan.attributes['childContextId'] = childContextId
-          if (result.checkpointId) spawnSpan.attributes['checkpointId'] = result.checkpointId
-          this.recorder.endSpan(spawnSpan, 'ok')
-          return result
-        } catch (err) {
-          await finish?.({ status: 'error', error: err instanceof Error ? err.message : String(err) })
-          await this.recordChild({ taskId, agentId, runId: childRunId, contextId: childContextId, status: 'error' })
-          this.emitAgentReturned(childRunId, { status: 'error', error: err instanceof Error ? err.message : String(err) })
-          spawnSpan.attributes['resultStatus'] = 'error'
-          this.recorder.endSpan(spawnSpan, 'error')
-          throw err
+          return await this.spawnChild(subConfig, goal, subInput, childTraceId, identity, run)
+        } finally {
+          await run?.finish(true)
         }
       },
     }
   }
 
+  private async spawnChild(
+    subConfig: AgentConfig, goal: string, subInput: string, childTraceId: string,
+    identity: Required<Pick<ChildAgentRecord, 'taskId' | 'agentId' | 'runId' | 'contextId'>> & Pick<ChildAgentRecord, 'operationId' | 'parentOperationId'>,
+    run?: SessionRun,
+  ): Promise<AgentResult> {
+    const { taskId, agentId, runId: childRunId, contextId: childContextId } = identity
+    const childRecorder = this.childRecorderFactory?.(subConfig, childContextId, childTraceId) ?? this.recorder
+    const parentControl = this.runControl
+    const spawnSpan = this.recorder.startSpan('agent.spawn', {
+      childAgentId: agentId, taskId, turn: this.turnNumber, childTraceId, childContextId, childRunId,
+    })
+    await this.recordChild({ ...identity, status: 'running' })
+    this.emitAgentSpawned(childRunId, agentId, goal)
+
+    let childPort = this.ioPort
+    let finish: ((c: AgentRunCompletedPayload) => Promise<void>) | undefined
+    let childCursor: CausalCursor | undefined
+    const finishOnce = async (terminal: AgentRunCompletedPayload) => {
+      const write = finish
+      finish = undefined
+      if (write) {
+        if (run) await run.confirmTrace(() => write(terminal))
+        else await write(terminal)
+      }
+    }
+
+    try {
+      const makePort = this.makeChildPort
+      if (makePort) {
+        const childEffective = resolveEffectiveBuiltinTools(subConfig, this.effectiveBuiltinTools)
+        const attach = () => makePort(childRunId, subConfig, {
+          agentId, goal, input: subInput, contextId: childContextId, parentId: this.agentRunId,
+          builtinTools: [...childEffective].sort(),
+        }, run?.eventIds)
+        const built = await (run ? run.confirmTrace(attach) : attach())
+        childPort = built.port
+        finish = built.finish
+        childCursor = built.cursor   // #30: child run gets its own cursor (parent/child isolated)
+      }
+      const result = await this.factory.spawn({
+        config:        subConfig,
+        goal,
+        input:         subInput,
+        contextId:     childContextId,
+        agentRunId:    childRunId,
+        stateStore:    this.stateStore,
+        recorder:      childRecorder,
+        ioPort:        childPort,
+        causalCursor:  childCursor,
+        extraTools:    this.extraTools,
+        eventStore:    this.eventStore,
+        makeChildPort: this.makeChildPort,
+        parentBuiltinTools: this.effectiveBuiltinTools,
+        parentRunControl:   parentControl,
+        [nativeSession]:    { run },
+        control:            this.controlOpts,
+      })
+      const terminal = completedPayload(result)
+      await finishOnce(terminal)
+      await this.recordChild({
+        ...identity,
+        ...terminal,
+        status: result.status === 'interrupted' ? 'interrupted' : result.status === 'completed' ? 'success' : 'error',
+      })
+      this.recorder.recordEvent(spawnSpan, 'agent.spawn.complete', { resultStatus: result.status })
+      this.emitAgentReturned(childRunId, terminal)
+      spawnSpan.attributes['resultStatus']   = result.status
+      spawnSpan.attributes['childTraceId']   = childTraceId
+      spawnSpan.attributes['childContextId'] = childContextId
+      if (result.checkpointId) spawnSpan.attributes['checkpointId'] = result.checkpointId
+      this.recorder.endSpan(spawnSpan, 'ok')
+      return result
+    } catch (err) {
+      const terminal = { status: 'error' as const, error: err instanceof Error ? err.message : String(err) }
+      await finishOnce(terminal)
+      await this.recordChild({ ...identity, status: 'error' })
+      this.emitAgentReturned(childRunId, terminal)
+      spawnSpan.attributes['resultStatus'] = 'error'
+      this.recorder.endSpan(spawnSpan, 'error')
+      throw err
+    }
+  }
+
   interrupt(): void {
-    this.eventQueue.push({ type: 'interrupt', payload: null })
+    if (this.sessionRun) this.sessionRun.interrupted = true
   }
 
   private async recordChild(record: ChildAgentRecord): Promise<void> {
@@ -429,9 +480,10 @@ export class AgentRuntime {
     signal: AbortSignal,
     lineage?: LineageBuffer,
   ): ToolContext {
+    const run = this.sessionRun
     const ctx: ToolContext = {
       workingMemory: this.memory,
-      agentFactory:  this.factory,
+      agentFactory:  run ? new AgentFactory(opts => run.effect(() => this.factory.spawn(opts))) : this.factory,
       stateStore:    this.stateStore,
       signal,
       requestSkill:  (name: string, scope?: 'turn' | 'session') => this.requestSkill(name, scope),
@@ -967,17 +1019,7 @@ export class AgentRuntime {
   }
 
   private async checkEvents(): Promise<void> {
-    // Poll stateStore for external interrupt signal (set by Milkie.interrupt)
-    const extInterrupt = await this.stateStore.get(`context:${this.contextId}:interrupt`)
-    if (extInterrupt) {
-      await this.stateStore.delete(`context:${this.contextId}:interrupt`)
-      this.eventQueue.unshift({ type: 'interrupt', payload: null })
-    }
-
-    const event = this.eventQueue.shift()
-    if (!event) return
-
-    if (event.type === 'interrupt') {
+    if (await this.sessionRun?.checkInterrupted()) {
       const resumeState = this.fsm.currentState.name
       // #175: drive lifecycle at the real interrupt point so the checkpoint
       // captures 'interrupted' (resume restores it). run()'s catch is guarded
@@ -992,8 +1034,6 @@ export class AgentRuntime {
       err.name = 'InterruptSignal'
       throw err
     }
-    // #181: eventQueue only ever carries 'interrupt' (which threw above), so the
-    // old `pendingEvents.push(event)` was unreachable — removed with the field.
   }
 
   // #73: build the resume-state checkpoint object. checkpointId is a content-free
@@ -1090,17 +1130,35 @@ export class AgentRuntime {
   // not state). No stateStore checkpoint blob is written. Requires an eventStore:
   // without one the run cannot be resumed (events are the sole resume substrate).
   private async persistCheckpoint(checkpoint: AgentCheckpoint): Promise<void> {
-    if (!this.eventStore) return
-    await this.eventStore.append({
-      id:        uuidv4(),
-      runId:     this.agentRunId,
-      type:      'agent.checkpoint',
-      actor:     this.config.agentId,
-      timestamp: Date.now(),
-      payload:   { checkpoint },
+    const run = this.sessionRun
+    if (!this.eventStore || !run) return
+    const eventStore = this.eventStore
+    const checkpointId = checkpoint.checkpointId!
+    await run.confirmTrace(async () => {
+      await eventStore.append({
+        id:        uuidv4(),
+        runId:     this.agentRunId,
+        type:      'agent.checkpoint',
+        actor:     this.config.agentId,
+        timestamp: Date.now(),
+        payload:   { checkpoint },
+      })
+      if (!checkpointFromEvents(await eventStore.readByRunId(this.agentRunId), checkpointId)) {
+        throw new Error('Cannot read the prepared checkpoint')
+      }
+      if (isCrashSafeEventStore(eventStore)) await eventStore.confirmRunDurable(this.agentRunId)
     })
-    this.lastCheckpointId = checkpoint.checkpointId
-    await this.stateStore.set(`context:${this.contextId}:checkpoint-run:latest`, this.agentRunId)
+    const latest = { runId: this.agentRunId, checkpointId }
+    try {
+      if (!await run.coordinator.publish(run.operation, run.latest, latest)) {
+        throw sessionError('SESSION_STATE_UNKNOWN', 'Run no longer owns the session checkpoint')
+      }
+    } catch (cause) {
+      run.retain()
+      throw cause
+    }
+    run.latest = latest
+    this.lastCheckpointId = checkpointId
   }
 
   // Load prior state for multi-turn continuation
@@ -1132,6 +1190,33 @@ export class AgentRuntime {
   }
 
   async run(input: string): Promise<AgentResult> {
+    return this.withSession(() => this.runTurn(input))
+  }
+
+  private async withSession<T>(execute: () => Promise<T>): Promise<T> {
+    if (this.replay) return execute()
+    const admitted = this.admittedRun
+    this.admittedRun = undefined
+    let run = admitted
+    if (!run) {
+      const coordinator = sessionCoordinator(this.stateStore, this.eventStore)
+      const { operation, latest } = await coordinator.acquire(this.contextId, {
+        kind: 'run', runId: this.agentRunId, reusableRunId: true, parent: this.parentSessionRun?.operation,
+      })
+      run = new SessionRun(coordinator, operation, latest)
+    }
+    this.sessionRun = run
+    try {
+      return await execute()
+    } finally {
+      run.closeEffects()
+      this.sessionRun = undefined
+      if (!admitted) await run.finish(!!this.parentSessionRun)
+    }
+  }
+
+  private async runTurn(input: string): Promise<AgentResult> {
+    this.lastCheckpointId = undefined
     this.rootSpan = this.recorder.startSpan('agent.run', {
       agentId:   this.config.agentId,
       goal:      this.goal,
@@ -1181,7 +1266,7 @@ export class AgentRuntime {
 
     try {
       this.runControl.throwIfStopped()
-      await this.executeFSM()
+      await this.executeLoop()
       // Turn completed successfully — crystallize.
       this.lifecycle.signal('done')
       this.crystallizeTurn(turnInput)
@@ -1206,6 +1291,11 @@ export class AgentRuntime {
         output: this.lastTextOutput,
       })
     } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code === 'SESSION_STATE_UNKNOWN') throw err
+      if ((err as { code?: string } | null)?.code === 'RUN_INTERRUPTED') {
+        try { await this.checkEvents() } catch (interrupted) { err = interrupted }
+        if ((err as { code?: string } | null)?.code === 'SESSION_STATE_UNKNOWN') throw err
+      }
       const isInterrupt = err instanceof Error && err.name === 'InterruptSignal'
       if (isInterrupt) {
         if (this.lifecycle.state === 'running') this.lifecycle.signal('interrupt')
@@ -1308,6 +1398,7 @@ export class AgentRuntime {
         error: structuredError,
       })
     } finally {
+      this.sessionRun?.closeEffects()
       this.runControl?.dispose()
       this.runControl = undefined
       this.ioControl = undefined
@@ -1323,9 +1414,11 @@ export class AgentRuntime {
 
   // Continue an existing session with new user input
   async continueTurn(input: string): Promise<AgentResult> {
-    this.setCurrentTurn(input)
-    this.turnNumber++
-    return this.run(input)
+    return this.withSession(async () => {
+      this.setCurrentTurn(input)
+      this.turnNumber++
+      return this.runTurn(input)
+    })
   }
 
   // Public so Milkie can drive multi-turn execution directly.
@@ -1337,6 +1430,10 @@ export class AgentRuntime {
   // lifecycle re-entry handled in checkEvents (interrupt→paused) and
   // executeSingleTool (retry via error_handling).
   async executeFSM(): Promise<void> {
+    return this.withSession(() => this.executeLoop())
+  }
+
+  private async executeLoop(): Promise<void> {
     this.runControl?.throwIfStopped()
     const state = this.fsm.currentState
     // A run can be resumed straight into a reserved terminal state (paused/failed)
@@ -1434,6 +1531,7 @@ export class AgentRuntime {
 
       let response
       try {
+        await this.checkEvents()
         this.runControl?.throwIfStopped()
         response = await this.ioPort.invokeLLM(request, {
           onEvent: this.onModelEvent,
@@ -1560,19 +1658,19 @@ export class AgentRuntime {
 
     try {
       this.runControl?.throwIfStopped()
+      const run = this.sessionRun
+      const control = this.runControl
       const output = await this.ioPort.invokeTool(
         state.handler,
         actionInput,
         signal => {
-          // #237: gate at thunk start so delayed / direct-custom IOPort wrappers
-          // cannot start the handler after deadline between runtime pre-gate and
-          // execute. Sample the run's IOPort clock (nowSample preferred) so
-          // virtual clocks trip RunControl as RUN_* — never leak IO_* from a
-          // run-level deadline. Replay never re-enters.
-          this.runControl?.assertInvocationAllowed(
-            this.ioPort.nowSample?.() ?? this.ioPort.now(),
-          )
-          return tool.handler(actionInput, this.buildToolContext(signal))
+          const execute = () => {
+            // The delayed I/O callback must still belong to this run, and its
+            // clock must pass the original run's cancellation/deadline gate.
+            control?.assertInvocationAllowed(this.ioPort.nowSample?.() ?? this.ioPort.now())
+            return tool.handler(actionInput, this.buildToolContext(signal))
+          }
+          return run ? run.effect(execute) : execute()
         },
         // Action states have no model tool_use id; keep metadata minimal and
         // stable so record/replay hashes match across paths.
@@ -1758,39 +1856,33 @@ export class AgentRuntime {
 
       try {
 
+        const run = this.sessionRun
+        const control = this.runControl
         const output   = await this.ioPort.invokeTool(
           call.name,
           effectiveInput,
           signal => {
-            // #237: fail closed at actual handler start (covers delayed wrappers
-            // and custom ports that call execute() directly). Re-sample the
-            // live IOPort clock so a virtual deadline trips RunControl as
-            // RUN_* — never ambient Date.now; never burn a Recording
-            // clock.read that replay would fail to consume.
-            this.runControl?.assertInvocationAllowed(
-              this.ioPort.nowSample?.() ?? this.ioPort.now(),
-            )
-            // #245: only reject when protocolReject is present (repair failed or
-            // schema invalid). Non-control tools with invalidArguments from #219
-            // are rejected here; control tools with successful repair proceed.
-            if (protocolReject) {
-              return Promise.reject(Object.assign(new Error(protocolReject.message), {
-                code: protocolReject.code,
-              }))
+            const execute = () => {
+              // #237: sample the admitted run's clock at the actual handler,
+              // not only when dispatching through a possibly delayed IOPort.
+              control?.assertInvocationAllowed(this.ioPort.nowSample?.() ?? this.ioPort.now())
+              // #245: only reject when repair fails or schema is invalid.
+              if (protocolReject) {
+                throw Object.assign(new Error(protocolReject.message), { code: protocolReject.code })
+              }
+              if (!CONTROL_TOOL_NAMES.has(call.name) && call.invalidArguments) {
+                throw Object.assign(new Error(call.invalidArguments.message), { code: call.invalidArguments.code })
+              }
+              return this.registry.execute(call.name, effectiveInput, this.buildToolContext(signal, lineage))
+                .catch(handlerErr => {
+                  if (CONTROL_TOOL_NAMES.has(call.name)) {
+                    const message = handlerErr instanceof Error ? handlerErr.message : String(handlerErr)
+                    throw Object.assign(new Error(message), { code: TOOL_EXECUTION_ERROR })
+                  }
+                  throw handlerErr
+                })
             }
-            if (!CONTROL_TOOL_NAMES.has(call.name) && call.invalidArguments) {
-              return Promise.reject(Object.assign(new Error(call.invalidArguments.message), {
-                code: call.invalidArguments.code,
-              }))
-            }
-            return this.registry.execute(call.name, effectiveInput, this.buildToolContext(signal, lineage))
-              .catch(handlerErr => {
-                if (CONTROL_TOOL_NAMES.has(call.name)) {
-                  const message = handlerErr instanceof Error ? handlerErr.message : String(handlerErr)
-                  throw Object.assign(new Error(message), { code: TOOL_EXECUTION_ERROR })
-                }
-                throw handlerErr
-              })
+            return run ? run.effect(execute) : execute()
           },
           {
             toolCallId: call.id,

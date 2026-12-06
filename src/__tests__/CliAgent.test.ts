@@ -88,6 +88,9 @@ test`
   })
 
   describe('run / resume / interrupt (need .milkie/ + state)', () => {
+    beforeEach(() => { jest.replaceProperty(process, 'env', { ...process.env, OPENAI_API_KEY: 'fixture' }) })
+    afterEach(() => { jest.restoreAllMocks() })
+
     function writeAgentFile(name: string, agentId: string): void {
       const content = `---
 agentId: ${agentId}
@@ -129,6 +132,7 @@ sys`
       const stateStore = new SQLiteStore({ path: path.join(tmpDir, '.milkie', 'state.sqlite') })
       await stateStore.init()
       await stateStore.set(`context:${contextId}:checkpoint-run:latest`, runId)
+      stateStore.close()
 
       const checkpoint = {
         checkpointId: 'checkpoint-terminal-error',
@@ -152,14 +156,17 @@ sys`
       fs.mkdirSync(path.join(tmpDir, '.milkie', 'runs'), { recursive: true })
       fs.writeFileSync(
         path.join(tmpDir, '.milkie', 'runs', `${runId}.jsonl`),
-        JSON.stringify({
+        [JSON.stringify({
+          id: 'legacy-start', runId, type: 'agent.run.started', actor: 'router', timestamp: 0,
+          payload: { agentId: 'router', goal: 'resume error', input: 'fixture', contextId },
+        }), JSON.stringify({
           id:        'checkpoint-event',
           runId,
           type:      'agent.checkpoint',
           actor:     'router',
           timestamp: 1,
           payload:   { checkpoint },
-        }) + '\n',
+        })].join('\n') + '\n',
       )
     }
 
@@ -230,6 +237,10 @@ sys`
 
       const cwdSpy = jest.spyOn(process, 'cwd').mockReturnValue(tmpDir)
       try {
+        const blocked = await main(['agent', 'resume', contextId])
+        expect(JSON.parse(blocked.stderr).error.code).toBe('SESSION_MIGRATION_REQUIRED')
+        const migrated = await main(['agent', 'migrate-sessions', '--data-dir', path.join(tmpDir, '.milkie')])
+        expect(JSON.parse(migrated.stdout)).toEqual({ migrated: true })
         const result = await main(['agent', 'resume', contextId])
         const resumedRunId = (JSON.parse(result.stdout.trim()) as { runId: string }).runId
         expect(resumedRunId).not.toBe(runId)
@@ -258,7 +269,7 @@ sys`
       }
     })
 
-    it('agent interrupt writes an interrupt flag for the contextId', async () => {
+    it('agent interrupt on an idle context returns no-active-run and writes no state', async () => {
       writeAgentFile('router.md', 'router')
       writeManifest([{ id: 'router', file: '../agents/router.md' }])
 
@@ -268,13 +279,9 @@ sys`
         expect(result.exitCode).toBe(0)
         expect(JSON.parse(result.stdout.trim())).toEqual({
           contextId: 'ctx-abc',
-          status:    'interrupt-signaled',
+          status:    'no-active-run',
         })
-        // Verify the flag actually persisted to SQLite
-        const ss = new SQLiteStore({ path: path.join(tmpDir, '.milkie', 'state.sqlite') })
-        await ss.init()
-        const flag = await ss.get('context:ctx-abc:interrupt')
-        expect(flag).toBe(true)
+        expect(fs.existsSync(path.join(tmpDir, '.milkie', 'state.sqlite'))).toBe(false)
       } finally {
         cwdSpy.mockRestore()
       }
