@@ -2,8 +2,17 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Event } from './types.js'
 import type { TerminalAppendResult } from './EventStore.js'
 
+export function traceCheckpointId(event: Event): string | undefined {
+  return event.type === 'agent.checkpoint'
+    ? (event.payload as { checkpoint?: { checkpointId?: string } } | null)?.checkpoint?.checkpointId
+    : undefined
+}
+
 export function isNewEvent(events: readonly Event[], event: Event): boolean {
-  const prior = events.filter(entry => entry.id === event.id)
+  const checkpointId = traceCheckpointId(event)
+  // An exact published reference must not be shadowed by a newly imported
+  // event with a different event ID but the same snapshot ID in this run.
+  const prior = events.filter(entry => entry.id === event.id || !!checkpointId && traceCheckpointId(entry) === checkpointId)
   if (prior.length === 0) return true
   const normalized = JSON.parse(JSON.stringify(event)) as Event
   if (prior.some(entry => !isDeepStrictEqual(JSON.parse(JSON.stringify(entry)), normalized))) {

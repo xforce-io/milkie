@@ -91,6 +91,12 @@ describe('#84 portable session export', () => {
     expect(preparePortableSession({ ...legacy, events: [...raw, ...session.events] }).reference)
       .toEqual({ runId: result.agentRunId, checkpointId: result.checkpointId })
     expect(() => preparePortableSession({ ...session, events: [...raw, { ...b, payload: a.payload }] })).toThrow(/Conflicting/)
+    const shadow = { ...a, id: 'shadow', payload: { checkpoint: { ...checkpointA, goal: 'bad snapshot' } } }
+    await expect(milkie.importSession({ ...session, events: [...session.events, shadow] }))
+      .rejects.toMatchObject({ code: 'INVALID_PORTABLE_SESSION' })
+    await expect(milkie.importSession({ ...session, events: session.events.map(event => event.id === a.id ? shadow : event) }))
+      .rejects.toMatchObject({ code: 'SESSION_EVENT_CONFLICT' })
+    expect(await eventStore.readByRunId(result.agentRunId)).toEqual(raw)
   })
 
   it('exports a versioned payload with the run-tree events and context vars', async () => {

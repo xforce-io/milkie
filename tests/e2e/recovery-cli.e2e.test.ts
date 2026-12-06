@@ -75,6 +75,16 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     })
   }
   const events = (id: string) => fs.readFileSync(path.join(dataDir, 'runs', `${id}.jsonl`), 'utf8').trim().split('\n').map(s => JSON.parse(s))
+  function appendUnpublishedCheckpoint(frame: Record<string, unknown>) {
+    const id = String(frame.runId)
+    const file = path.join(dataDir, 'runs', `${id}.jsonl`)
+    const published = events(id).find(event => event.type === 'agent.checkpoint' && event.payload.checkpoint.checkpointId === frame.checkpointId)
+    expect(published).toBeDefined()
+    const checkpoint = { ...published.payload.checkpoint,
+      checkpointId: `checkpoint:v1:${id}:unpublished`, goal: 'must not restore this goal' }
+    // No writer is active. This models a trace append whose publication did not happen.
+    fs.appendFileSync(file, JSON.stringify({ ...published, id: 'unpublished', payload: { checkpoint } }) + '\n')
+  }
   function assertTerminal(frame: Record<string, unknown>) {
     const terminal = events(String(frame.runId)).find(e => e.type === 'agent.run.completed').payload
     for (const key of ['status', 'stopReason', 'stopCode', 'partial', 'checkpointId', 'artifacts']) expect(frame[key]).toEqual(terminal[key])
@@ -85,6 +95,7 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     const original = JSON.parse(first.stdout)
     expect(original.stopReason).toBe('budget_exhausted')
     assertTerminal(original)
+    appendUnpublishedCheckpoint(original)
     expect(JSON.parse((await cli(['agent', 'interrupt', 'cli-case'])).stdout).status).toBe('no-active-run')
     const cliHold = holdNextModel()
     const pendingCli = cli(['agent', 'resume', 'cli-case'])
@@ -107,6 +118,8 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     const paused = JSON.parse((await pendingCli).stdout)
     expect(paused.runId).not.toBe(original.runId)
     expect(paused.stopReason).toBe('interrupted')
+    expect(events(paused.runId).find(e => e.type === 'agent.run.started').payload)
+      .toMatchObject({ resumedFromCheckpointId: original.checkpointId, goal: 'i' })
     assertTerminal(paused)
     mode = 'text'
     const resumed = JSON.parse((await cli(['agent', 'resume', 'cli-case'])).stdout)
@@ -139,6 +152,8 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
     mode = 'loop'
     const httpFirst = await turn('/chat')
     expect(httpFirst.stopReason).toBe('budget_exhausted')
+    appendUnpublishedCheckpoint(httpFirst)
+    const exported = await (await post('/session/export')).json()
     expect(await (await post('/interrupt')).json()).toMatchObject({ signaled: false })
     const httpHold = holdNextModel()
     const pendingHttp = turn('/resume')
@@ -156,15 +171,28 @@ test('CLI run/interrupt/resume and real serve preserve independent recovery reco
       expect(rejection).toContain('CONTEXT_BUSY')
       expect(rejection).not.toContain(id)
       expect(requests).toBe(calls)
+      const importWhileBusy = await post('/session/import', { session: exported, expectedLatestRunId: 'not-current' })
+      expect(importWhileBusy.status).toBe(409)
+      expect(await importWhileBusy.json()).toMatchObject({ code: 'CONTEXT_BUSY' })
       expect(await (await post('/interrupt', { runId: httpFirst.runId })).json()).toMatchObject({ signaled: false })
       expect(await (await post('/interrupt', { runId: id })).json()).toMatchObject({ signaled: true })
       expect(await (await post('/context/state')).json()).toMatchObject({ exists: true, interruptSignaled: true })
     } finally { httpHold.release() }
-    expect((await pendingHttp).stopReason).toBe('interrupted')
+    const pausedHttp = await pendingHttp
+    expect(pausedHttp.stopReason).toBe('interrupted')
+    expect(events(pausedHttp.runId).find(e => e.type === 'agent.run.started').payload)
+      .toMatchObject({ resumedFromCheckpointId: httpFirst.checkpointId, goal: 'continue' })
     mode = 'text'
     const httpResumed = await turn('/resume')
     expect(httpResumed.stopReason).toBe('model_stop')
     expect(httpResumed.runId).not.toBe(httpFirst.runId)
+    const outdated = await post('/session/import', { session: exported, expectedLatestRunId: httpFirst.runId })
+    expect(outdated.status).toBe(409)
+    expect(await outdated.json()).toMatchObject({ code: 'SESSION_IMPORT_CONFLICT' })
+    const imported = await post('/session/import', { session: exported, expectedLatestRunId: httpResumed.runId })
+    expect(imported.status).toBe(200)
+    expect(await imported.json()).toMatchObject({ contextId: 'http-case', conditionApplied: true })
+    expect(await (await post('/context/state')).json()).toMatchObject({ latestCheckpoint: { runId: httpFirst.runId } })
     expect(requests).toBeGreaterThanOrEqual(4)
   } finally {
     await Promise.all(children.map(stop))

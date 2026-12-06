@@ -40,6 +40,7 @@ import {
 } from './IOPort.js'
 import type { IEventStore } from '../trace/EventStore.js'
 import { isCrashSafeEventStore, isIdempotentEventStore, isManagedRunEventStore } from '../trace/EventStore.js'
+import { isNewEvent } from '../trace/eventIdentity.js'
 import { RecordingIOPort } from '../trace/RecordingIOPort.js'
 import { CausalCursor } from '../trace/CausalCursor.js'
 import type { ITraceObjectStore } from '../trace/TraceObjectStore.js'
@@ -87,7 +88,7 @@ import {
   projectPortableRunTree,
 } from './PortableSession.js'
 import { sessionError, type CheckpointReference, type RecoveryAudit, type SessionOperation, type SessionCoordinator, type SessionOperationTarget } from './SessionCoordinator.js'
-import { SessionRun, sessionCoordinator } from './SessionRun.js'
+import { nativeSession, SessionRun, sessionCoordinator } from './SessionRun.js'
 import { getLogger, type ServiceLogger } from '../logging/logger.js'
 
 export { SessionImportConflictError } from './SessionCoordinator.js'
@@ -266,7 +267,7 @@ export class Milkie {
     if (!this.eventStore) return undefined
     const eventStore = this.eventStore
     const objectStore = this.traceObjectStore ?? undefined
-    return async (childRunId, childConfig, start, run) => {
+    return async (childRunId, childConfig, start, eventIds) => {
       const gw     = this.resolveGateway(childConfig)
       const cursor = new CausalCursor()
       const trusted = this.trustedProviderFamily(childConfig)
@@ -278,7 +279,7 @@ export class Milkie {
         objectStore,
         cursor,
         trusted,
-        run?.eventIds,
+        eventIds,
       )
       await port.attach(start)
       return { port, finish: (c) => port.detach(c), cursor }
@@ -527,7 +528,7 @@ export class Milkie {
       contextId,
       agentRunId,
       stateStore:      this.stateStore,
-      sessionRun:      run,
+      [nativeSession]: { run },
       recorder,
       ioPort,
       eventStore:      this.eventStore ?? undefined,
@@ -628,6 +629,12 @@ export class Milkie {
         const starts = trace.filter(event => event.type === 'agent.run.started')
         const terminals = trace.filter(event => event.type === 'agent.run.completed')
         // Original v1 could import the identical events more than once.
+        const byId = new Map<string, Event>()
+        for (const event of trace) {
+          const prior = byId.get(event.id)
+          if (prior) isNewEvent([prior], event)
+          else byId.set(event.id, event)
+        }
         const start = starts[0]
         const payload = start?.payload as AgentRunStartedPayload | undefined
         if (!start || !payload?.contextId || starts.some(e => e.id !== start.id) || terminals.some(e => e.id !== terminals[0]?.id)
@@ -683,8 +690,8 @@ export class Milkie {
         if (isCrashSafeEventStore(events)) await events.confirmRunDurable(runId)
       }
     }
-    if (!await this.sessions.completeRecovery(target, terminal)) return { status: 'operation_mismatch' }
-    return { status: 'released', audit: await this.sessions.getRecoveryAudit(target) }
+    const status = await this.sessions.completeRecovery(target, terminal)
+    return status === 'operation_mismatch' ? { status } : { status, audit: await this.sessions.getRecoveryAudit(target) }
   }
 
   /**
@@ -845,7 +852,7 @@ export class Milkie {
       agentRunId:      runId,
       parentId:        snapshot.parentId,
       previousRunId:   snapshot.previousRunId,
-      replay:          true,
+      [nativeSession]: { replay: true },
       stateStore:      new MemoryStore(),  // ephemeral
       recorder,
       ioPort:          proxyPort,            // NOT wrapped — replay writes no events

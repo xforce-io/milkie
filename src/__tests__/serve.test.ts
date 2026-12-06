@@ -19,7 +19,7 @@ import { ModelGatewayError } from '../gateway/ModelGatewayError'
  * events in one LLM turn, then finishes. Drives the streaming path when invoke
  * is given onModelEvent.
  */
-function buildTextMilkie(deltas: string[]): { milkie: Milkie; agentId: string; broadcaster: BroadcastingEventStore } {
+function buildTextMilkie(deltas: string[], stateStore = new MemoryStore()): { milkie: Milkie; agentId: string; broadcaster: BroadcastingEventStore } {
   const broadcaster = new BroadcastingEventStore(new MemoryEventStore())
   const full = deltas.join('')
   const gateway: IModelGateway = {
@@ -35,7 +35,7 @@ function buildTextMilkie(deltas: string[]): { milkie: Milkie; agentId: string; b
     fsm: { states: [{ name: 'react', type: 'llm' }] },
     model: { provider: 'stub', model: 'stub', adapter: 'stub' },
   }
-  const milkie = new Milkie({ stateStore: new MemoryStore(), eventStore: broadcaster, gateway })
+  const milkie = new Milkie({ stateStore, eventStore: broadcaster, gateway })
   milkie.registerAgent(agent)
   return { milkie, agentId: 'echo', broadcaster }
 }
@@ -402,6 +402,38 @@ describe('createServeServer', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  it('does not subscribe when the SSE client closes before admission completes', async () => {
+    const store = new MemoryStore()
+    const { milkie, agentId, broadcaster } = buildTextMilkie(['admitted after disconnect'], store)
+    const invoke = jest.spyOn(milkie, 'invoke')
+    const subscribe = jest.spyOn(broadcaster, 'subscribeRun')
+    const commit = store.commitSession.bind(store)
+    let entered!: () => void, release!: () => void
+    const atAdmission = new Promise<void>(resolve => { entered = resolve })
+    const allowCommit = new Promise<void>(resolve => { release = resolve })
+    jest.spyOn(store, 'commitSession').mockImplementation(async (checks, writes) => {
+      if (writes.some(({ value }) => (value as { operation?: unknown }).operation)) {
+        entered()
+        await allowCommit
+      }
+      return commit(checks, writes)
+    })
+    const server = createServeServer({ milkie, agentId, broadcaster })
+    const closed = new Promise<void>(resolve => server.prependOnceListener('request', (_req, res) => res.once('close', resolve)))
+    const port = await listen(server)
+    const { req, done } = sse(port, 'POST', '/chat', { contextId: 'early-disconnect', input: 'go' })
+    void done.catch(() => undefined)
+    try {
+      await atAdmission
+      req.destroy()
+      await closed
+    } finally { release() }
+    const run = await invoke.mock.results[0]!.value
+    expect(run).toMatchObject({ status: 'completed', output: 'admitted after disconnect' })
+    expect(subscribe).not.toHaveBeenCalled()
+    expect((await milkie.getContextState('early-disconnect')).latestCheckpoint).toMatchObject({ runId: run.agentRunId })
   })
 
   it('a client disconnecting mid-stream does not crash the server', async () => {

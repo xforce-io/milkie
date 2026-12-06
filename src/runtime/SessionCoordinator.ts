@@ -269,17 +269,16 @@ export class SessionCoordinator {
     })
   }
 
-  async completeRecovery(target: SessionOperationTarget, terminal: NonNullable<RecoveryAudit['terminal']>): Promise<boolean> {
-    return this.update(target.contextId, async current => {
+  async completeRecovery(target: SessionOperationTarget, terminal: NonNullable<RecoveryAudit['terminal']>): Promise<'released' | 'already_released' | 'operation_mismatch'> {
+    return this.update<'released' | 'already_released' | 'operation_mismatch'>(target.contextId, async current => {
       const op = this.owned(current, target)
       const audit = await this.getRecoveryAudit(target)
-      if (!audit) return { result: false }
-      if (audit.completedAt !== undefined) return { result: true }
-      if (op?.phase !== 'reconciling') return { result: false }
+      if (audit?.completedAt !== undefined) return { result: 'already_released' }
+      if (!audit || op?.phase !== 'reconciling') return { result: 'operation_mismatch' }
       return {
         next: { latest: current?.latest },
         writes: [{ key: auditKey(target.operationId), value: { ...audit, completedAt: Date.now(), terminal } }],
-        result: true,
+        result: 'released',
       }
     })
   }

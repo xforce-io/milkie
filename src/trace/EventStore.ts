@@ -33,7 +33,8 @@ export interface IEventStore {
 }
 
 /** Optional atomic append capability. An equal (runId, eventId, content) is a
- * no-op; a different payload for the same identity is a conflict. */
+ * no-op; a different payload for the same identity is a conflict. An exact
+ * checkpoint ID must not be reused by another event in the same run. */
 export interface IIdempotentEventStore extends IEventStore {
   appendIfAbsent(event: Event): Promise<boolean>
 }

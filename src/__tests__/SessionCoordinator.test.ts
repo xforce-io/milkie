@@ -79,12 +79,15 @@ describe('SessionCoordinator', () => {
       contextId: 'ctx', operationId: operation.operationId, runId: 'old',
       actor: 'operator', reason: 'test process stopped', requestedAt: expect.any(Number),
     })
-    expect(await session.completeRecovery(operation, 'not_recorded')).toBe(true)
+    expect((await Promise.all([
+      session.completeRecovery(operation, 'not_recorded'),
+      session.completeRecovery(operation, 'not_recorded'),
+    ])).sort()).toEqual(['already_released', 'released'])
     const next = await session.acquire('ctx', { kind: 'run', runId: 'new' })
     expect(await session.beginRecovery(operation, 'other', 'retry')).toEqual({
       audit: { ...prepared?.audit, terminal: 'not_recorded', completedAt: expect.any(Number) },
     })
-    expect(await session.completeRecovery(operation, 'not_recorded')).toBe(true)
+    expect(await session.completeRecovery(operation, 'not_recorded')).toBe('already_released')
     expect((await session.read('ctx'))?.operation).toEqual(next.operation)
   })
 })

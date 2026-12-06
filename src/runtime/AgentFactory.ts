@@ -5,6 +5,8 @@ import type { ITrajectoryRecorder } from '../types/trajectory.js'
 import type { ToolDefinition } from '../types/tool.js'
 import type { IIOPort } from './IOPort.js'
 import type { RunControl } from './RunControl.js'
+import type { AgentRuntimeOptions } from './AgentRuntime.js'
+import type { nativeSession } from './SessionRun.js'
 
 export interface AgentSpawnOptions {
   config:      AgentConfig
@@ -27,7 +29,7 @@ export interface AgentSpawnOptions {
   /** #237: parent run control inheritance. */
   parentRunControl?: RunControl
   /** @internal: native child execution already admitted before its trace starts. */
-  sessionRun?: import('./SessionRun.js').SessionRun
+  [nativeSession]?: AgentRuntimeOptions[typeof nativeSession]
 }
 
 // Forward declaration to avoid circular import — resolved at runtime

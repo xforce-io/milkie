@@ -82,13 +82,13 @@ import { modelErrorEnvelope } from '../gateway/ModelGatewayError.js'
 import { isCrashSafeEventStore } from '../trace/EventStore.js'
 import { checkpointFromEvents } from '../trace/diagnostics/checkpointFromEvents.js'
 import { sessionError } from './SessionCoordinator.js'
-import { SessionRun, sessionCoordinator } from './SessionRun.js'
+import { nativeSession, SessionRun, sessionCoordinator } from './SessionRun.js'
 
 export type MakeChildPort = (
   childRunId:  string,
   childConfig: AgentConfig,
   start:       AgentRunStartedPayload,
-  run?:        SessionRun,
+  eventIds?:   SessionRun['eventIds'],
 ) => Promise<{ port: IIOPort; finish: (c: AgentRunCompletedPayload) => Promise<void>; cursor?: CausalCursor }>
 
 export interface AgentRuntimeOptions {
@@ -156,11 +156,7 @@ export interface AgentRuntimeOptions {
   /** #257: recorded budget decisions replay request projection and pre-I/O rejection in order. */
   replayContextBudgetDecisions?: ContextBudgetReplayDecision[]
   /** @internal */
-  sessionRun?: SessionRun
-  /** @internal */
-  replay?: boolean
-  /** @internal */
-  parentSessionRun?: SessionRun
+  [nativeSession]?: { run?: SessionRun; parent?: SessionRun; replay?: boolean }
 }
 
 export type ContextBudgetReplayDecision =
@@ -267,9 +263,9 @@ export class AgentRuntime {
     this.stateStore      = opts.stateStore
     this.recorder        = opts.recorder
     this.eventStore      = opts.eventStore
-    this.admittedRun     = opts.sessionRun
-    this.parentSessionRun = opts.parentSessionRun
-    this.replay          = opts.replay === true
+    this.admittedRun     = opts[nativeSession]?.run
+    this.parentSessionRun = opts[nativeSession]?.parent
+    this.replay          = opts[nativeSession]?.replay === true
     this.replayWmSnapshots = opts.replayWmSnapshots
     this.replayContextBudgetDecisions = opts.replayContextBudgetDecisions
     this.traceObjectStore = opts.traceObjectStore
@@ -310,8 +306,7 @@ export class AgentRuntime {
         makeChildPort:        this.makeChildPort,
         parentBuiltinTools:   this.effectiveBuiltinTools,
         parentRunControl:     spawnOpts.parentRunControl ?? this.runControl,
-        parentSessionRun:     this.sessionRun,
-        replay:               this.replay,
+        [nativeSession]:       { ...spawnOpts[nativeSession], parent: this.sessionRun, replay: this.replay },
         // Child RunControlOptions (deadline/signal) inherit caller/parent opts;
         // never pass the resolved IO snapshot here — that is signal-only and
         // would drop deadlineAt from the child's RunControl.create input.
@@ -419,7 +414,7 @@ export class AgentRuntime {
         const attach = () => makePort(childRunId, subConfig, {
           agentId, goal, input: subInput, contextId: childContextId, parentId: this.agentRunId,
           builtinTools: [...childEffective].sort(),
-        }, run)
+        }, run?.eventIds)
         const built = await (run ? run.confirmTrace(attach) : attach())
         childPort = built.port
         finish = built.finish
@@ -440,7 +435,7 @@ export class AgentRuntime {
         makeChildPort: this.makeChildPort,
         parentBuiltinTools: this.effectiveBuiltinTools,
         parentRunControl:   parentControl,
-        sessionRun:         run,
+        [nativeSession]:    { run },
         control:            this.controlOpts,
       })
       const terminal = completedPayload(result)

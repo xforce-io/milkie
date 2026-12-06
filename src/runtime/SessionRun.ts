@@ -2,6 +2,9 @@ import type { IStateStore } from '../types/store.js'
 import type { IEventStore } from '../trace/EventStore.js'
 import { SessionCoordinator, sessionError, type CheckpointReference, type SessionOperation } from './SessionCoordinator.js'
 
+/** Only the native runtime may supply an admitted run or isolated replay. */
+export const nativeSession = Symbol('nativeSession')
+
 export function sessionCoordinator(store: IStateStore, events?: IEventStore | null): SessionCoordinator {
   // An opaque event backend needs the host to explicitly initialize/migrate
   // the state domain; a missing enumeration is not proof that it is empty.

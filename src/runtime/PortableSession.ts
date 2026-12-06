@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { Event, AgentSpawnedPayload, AgentRunStartedPayload } from '../trace/types.js'
 import type { IEventStore } from '../trace/EventStore.js'
+import { traceCheckpointId } from '../trace/eventIdentity.js'
 import type { JSONValue } from '../types/common.js'
 import type { AgentCheckpoint } from '../types/store.js'
 import { sessionError, type CheckpointReference } from './SessionCoordinator.js'
@@ -100,6 +101,7 @@ export function preparePortableSession(input: PortableSession): {
     invalid('Invalid portable session manifest, events or variables')
   }
   const seen = new Map<string, Event>()
+  const snapshots = new Map<string, string>()
   function validateEvent(event: Event) {
     if (typeof event?.runId !== 'string' || !event.runId || /[/\\\0]/.test(event.runId) || event.runId === '.' || event.runId === '..'
       || typeof event.id !== 'string' || !event.id || typeof event.type !== 'string'
@@ -112,6 +114,13 @@ export function preparePortableSession(input: PortableSession): {
     const existing = seen.get(key)
     if (existing && !isDeepStrictEqual(existing, event)) invalid('Conflicting portable session event ID')
     seen.set(key, event)
+    const checkpointId = traceCheckpointId(event)
+    if (checkpointId) {
+      const snapshotKey = JSON.stringify([event.runId, checkpointId])
+      const previous = snapshots.get(snapshotKey)
+      if (previous !== undefined && previous !== event.id) invalid('Conflicting portable session checkpoint ID')
+      snapshots.set(snapshotKey, event.id)
+    }
   }
   for (const event of session.events) validateEvent(event)
   const published = lastCheckpointIndex(session.events, latestRunId, () => true)
