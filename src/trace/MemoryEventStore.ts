@@ -1,13 +1,13 @@
-import type { IIdempotentEventStore } from './EventStore.js'
+import type { IIdempotentEventStore, IManagedRunEventStore, TerminalAppendResult } from './EventStore.js'
 import type { Event } from './types.js'
-import { isNewEvent } from './eventIdentity.js'
+import { isNewEvent, managedTerminalStatus } from './eventIdentity.js'
 
 /**
  * Process-local in-memory event store. Loses data on restart. Default
  * for tests and demos; durable workloads should use JsonlEventStore or
  * a backend-specific implementation.
  */
-export class MemoryEventStore implements IIdempotentEventStore {
+export class MemoryEventStore implements IIdempotentEventStore, IManagedRunEventStore {
   private readonly events: Map<string, Event[]> = new Map()
 
   async append(event: Event): Promise<void> {
@@ -18,6 +18,12 @@ export class MemoryEventStore implements IIdempotentEventStore {
     if (!isNewEvent(this.events.get(event.runId) ?? [], event)) return false
     this.record(event)
     return true
+  }
+
+  async appendManagedTerminal(event: Event, startedId: string): Promise<TerminalAppendResult> {
+    const status = managedTerminalStatus(this.events.get(event.runId) ?? [], event, startedId)
+    if (status === 'appended') this.record(event)
+    return status
   }
 
   private record(event: Event): void {

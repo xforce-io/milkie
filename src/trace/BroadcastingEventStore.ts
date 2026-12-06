@@ -1,5 +1,5 @@
-import type { ICrashSafeEventStore, IEventStore, IIdempotentEventStore } from './EventStore.js'
-import { isCrashSafeEventStore, isIdempotentEventStore } from './EventStore.js'
+import type { ICrashSafeEventStore, IEventStore, IIdempotentEventStore, IManagedRunEventStore } from './EventStore.js'
+import { isCrashSafeEventStore, isIdempotentEventStore, isManagedRunEventStore } from './EventStore.js'
 import type { Event } from './types.js'
 
 type Subscriber = (event: Event) => void
@@ -27,11 +27,19 @@ export class BroadcastingEventStore implements IEventStore {
   private readonly contextIdByRunId: Map<string, string> = new Map()
   private readonly crashSafeInner: ICrashSafeEventStore | null
   readonly appendIfAbsent?: IIdempotentEventStore['appendIfAbsent']
+  readonly appendManagedTerminal?: IManagedRunEventStore['appendManagedTerminal']
 
   constructor(private readonly inner: IEventStore) {
     this.crashSafeInner = isCrashSafeEventStore(inner) ? inner : null
     // Preparation and recovery writes are not live execution progress.
     if (isIdempotentEventStore(inner)) this.appendIfAbsent = inner.appendIfAbsent.bind(inner)
+    if (isManagedRunEventStore(inner)) {
+      this.appendManagedTerminal = async (event, startedId, options) => {
+        const result = await inner.appendManagedTerminal(event, startedId, options)
+        if (result === 'appended' && options?.live) await this.broadcast(event)
+        return result
+      }
+    }
   }
 
   /** Present only when the inner store is crash-safe — enables finalization durability. */
@@ -41,7 +49,10 @@ export class BroadcastingEventStore implements IEventStore {
 
   async append(event: Event): Promise<void> {
     await this.inner.append(event)
+    await this.broadcast(event)
+  }
 
+  private async broadcast(event: Event): Promise<void> {
     if (event.type === 'agent.run.started') {
       const payload = event.payload as { contextId: string }
       this.contextIdByRunId.set(event.runId, payload.contextId)

@@ -40,6 +40,17 @@ export function isIdempotentEventStore(store: IEventStore): store is IIdempotent
   return typeof (store as Partial<IIdempotentEventStore>).appendIfAbsent === 'function'
 }
 
+export type TerminalAppendResult = 'appended' | 'existing' | 'no_started'
+
+export interface IManagedRunEventStore extends IEventStore {
+  /** Atomically checks this attempt's started and reserved terminal IDs. */
+  appendManagedTerminal(event: Event, startedId: string, options?: { live?: boolean }): Promise<TerminalAppendResult>
+}
+
+export function isManagedRunEventStore(store: IEventStore): store is IManagedRunEventStore {
+  return typeof (store as Partial<IManagedRunEventStore>).appendManagedTerminal === 'function'
+}
+
 /**
  * Optional crash-safe durability capability for evidence used by
  * task outcome finalization (#227 / s-017). Memory stores do not implement this.

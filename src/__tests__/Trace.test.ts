@@ -169,6 +169,23 @@ describe('JsonlEventStore', () => {
     expect(await store.readByRunId('run-a')).toEqual([event, next])
   })
 
+  it('never records both normal completion and abandonment for one managed attempt', async () => {
+    const store = new JsonlEventStore(dir)
+    const recovery = new JsonlEventStore(dir)
+    const runId = 'reused-run'
+    const normal = makeEvent({ id: 'terminal-2', runId, type: 'agent.run.completed', payload: { status: 'completed' } })
+    const abandoned = { ...normal, payload: { status: 'interrupted', error: { code: 'RUN_ABANDONED' } } }
+    await store.append(makeEvent({ id: 'started-1', runId, type: 'agent.run.started' }))
+    await store.append({ ...normal, id: 'terminal-1' })
+    expect(await recovery.appendManagedTerminal(abandoned, 'started-2')).toBe('no_started')
+    await store.append(makeEvent({ id: 'started-2', runId, type: 'agent.run.started' }))
+    const results = await Promise.all([
+      store.appendManagedTerminal(normal, 'started-2'), recovery.appendManagedTerminal(abandoned, 'started-2'),
+    ])
+    expect(results.sort()).toEqual(['appended', 'existing'])
+    expect((await store.readByRunId(runId)).map(event => event.id)).toEqual(['started-1', 'terminal-1', 'started-2', 'terminal-2'])
+  })
+
   it('creates baseDir lazily', async () => {
     const nested = path.join(dir, 'a', 'b', 'c')
     const store = new JsonlEventStore(nested)

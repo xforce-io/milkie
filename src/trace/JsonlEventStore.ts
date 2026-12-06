@@ -1,8 +1,8 @@
 import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, promises as fs, readFileSync, readSync } from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
-import type { ICrashSafeEventStore, IIdempotentEventStore } from './EventStore.js'
-import { isNewEvent } from './eventIdentity.js'
+import type { ICrashSafeEventStore, IIdempotentEventStore, IManagedRunEventStore, TerminalAppendResult } from './EventStore.js'
+import { isNewEvent, managedTerminalStatus } from './eventIdentity.js'
 import type { Event } from './types.js'
 import {
   fsyncDirectory,
@@ -17,13 +17,14 @@ import {
  * Directory is created lazily on first write with durable parent fsync
  * (#227 crash-safe evidence). confirmRunDurable always fsyncs base parent.
  */
-export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventStore {
+export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventStore, IManagedRunEventStore {
   readonly durability = 'crash-safe' as const
   private dirEnsured = false
 
   constructor(private readonly baseDir: string) {}
 
   private fileFor(runId: string): string {
+    if (!runId || /[/\\\0]/.test(runId) || runId === '.' || runId === '..') throw new TypeError('Invalid run ID')
     return path.join(this.baseDir, `${runId}.jsonl`)
   }
 
@@ -34,18 +35,29 @@ export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventSt
   }
 
   async append(event: Event): Promise<void> {
-    await this.appendLocked(event, false)
+    await this.withRunFile(event.runId, fd => appendFileSync(fd, JSON.stringify(event) + '\n', 'utf8'))
   }
 
   async appendIfAbsent(event: Event): Promise<boolean> {
-    return this.appendLocked(event, true)
+    return this.withRunFile(event.runId, fd => {
+      if (!isNewEvent(this.parseEvents(readFileSync(fd, 'utf8')), event)) return false
+      appendFileSync(fd, JSON.stringify(event) + '\n', 'utf8')
+      return true
+    })
   }
 
-  private async appendLocked(event: Event, deduplicate: boolean): Promise<boolean> {
-    const line = JSON.stringify(event) + '\n'
+  async appendManagedTerminal(event: Event, startedId: string): Promise<TerminalAppendResult> {
+    return this.withRunFile(event.runId, fd => {
+      const status = managedTerminalStatus(this.parseEvents(readFileSync(fd, 'utf8')), event, startedId)
+      if (status === 'appended') appendFileSync(fd, JSON.stringify(event) + '\n', 'utf8')
+      return status
+    })
+  }
+
+  private async withRunFile<T>(runId: string, update: (fd: number) => T): Promise<T> {
     await this.ensureDir()
     const { default: Database } = await import('better-sqlite3')
-    const file = this.fileFor(event.runId)
+    const file = this.fileFor(runId)
     // The SQLite transaction is only the cross-process lock. The JSONL file
     // remains the source of truth, including after a process is killed.
     const lock = new Database(`${file}.lock.sqlite`)
@@ -54,9 +66,7 @@ export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventSt
         const fd = openSync(file, 'a+')
         try {
           this.trimIncompleteTail(fd)
-          if (deduplicate && !isNewEvent(this.parseEvents(readFileSync(fd, 'utf8')), event)) return false
-          appendFileSync(fd, line, 'utf8')
-          return true
+          return update(fd)
         } finally {
           closeSync(fd)
         }

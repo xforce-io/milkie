@@ -7,7 +7,9 @@ import {
   type ToolInvocationOptions,
 } from '../runtime/IOPort.js'
 import type { IEventStore } from './EventStore.js'
+import { isCrashSafeEventStore, isManagedRunEventStore } from './EventStore.js'
 import type {
+  AgentRunCompletedEvent,
   LlmRequestedPayload,
   LlmRespondedPayload,
   ToolRequestedPayload,
@@ -84,6 +86,7 @@ export class RecordingIOPort implements IIOPort {
     private readonly objectStore?: ITraceObjectStore,
     private readonly cursor?: CausalCursor,
     private readonly trustedProvider?: TrustedProviderFamily | 'unknown',
+    private readonly managedEvents?: { startedEventId: string; terminalEventId: string },
   ) {}
 
   private async outputMetadata(output: unknown): Promise<{ outputHash?: string; outputBytes?: number }> {
@@ -139,7 +142,7 @@ export class RecordingIOPort implements IIOPort {
 
   async attach(payload: AgentRunStartedPayload): Promise<void> {
     await this.flushPendingNondet()
-    const id = this.inner.uuid()
+    const id = this.managedEvents?.startedEventId ?? this.inner.uuid()
     await this.store.append({
       id,
       runId:     this.runId,
@@ -158,8 +161,8 @@ export class RecordingIOPort implements IIOPort {
     // fall back to lastLlmRespondedId for older cursors / success-only paths.
     const completionCause =
       this.cursor?.lastLlmTerminalId ?? this.cursor?.lastLlmRespondedId
-    await this.store.append({
-      id:        this.inner.uuid(),
+    const terminal: AgentRunCompletedEvent = {
+      id:        this.managedEvents?.terminalEventId ?? this.inner.uuid(),
       runId:     this.runId,
       type:      'agent.run.completed',
       actor:     this.actor,
@@ -168,7 +171,14 @@ export class RecordingIOPort implements IIOPort {
       ...(completionCause ? { causedBy: completionCause } : {}),
       timestamp: this.inner.now(),
       payload,
-    })
+    }
+    if (this.managedEvents && isManagedRunEventStore(this.store)) {
+      const result = await this.store.appendManagedTerminal(terminal, this.managedEvents.startedEventId, { live: true })
+      if (result === 'no_started') throw new Error('Cannot confirm managed run terminal without its start event')
+    } else {
+      await this.store.append(terminal)
+    }
+    if (this.managedEvents && isCrashSafeEventStore(this.store)) await this.store.confirmRunDurable(this.runId)
   }
 
   async invokeLLM(request: ModelRequest, options?: LLMInvocationOptions): Promise<ModelResponse> {
