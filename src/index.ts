@@ -198,6 +198,7 @@ export type { RecordedLlmFailureEnvelope, TrustedProviderFamily } from './trace/
 export { LLM_OUTCOME_SCHEMA_VERSION } from './trace/types.js'
 
 export type {
+  IAtomicSessionStore,
   IStateStore,
   AgentCheckpoint,
   AgentEvent,

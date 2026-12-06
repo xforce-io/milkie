@@ -1,10 +1,10 @@
-import type { IStateStore } from '../types/store.js'
+import type { IAtomicSessionStore } from '../types/store.js'
 
 export interface SQLiteStoreOptions {
   path: string
 }
 
-export class SQLiteStore implements IStateStore {
+export class SQLiteStore implements IAtomicSessionStore {
   private db!: import('better-sqlite3').Database
   private readonly path: string
 
@@ -51,8 +51,9 @@ export class SQLiteStore implements IStateStore {
     const stmt = this.db.prepare('SELECT value, expires FROM kv WHERE key = ?')
     const row = stmt.get(key) as { value: string; expires: number | null } | undefined
     if (!row) return undefined
-    if (row.expires && Date.now() > row.expires) {
-      await this.delete(key)
+    const now = Date.now()
+    if (row.expires !== null && now >= row.expires) {
+      this.db.prepare('DELETE FROM kv WHERE key = ? AND expires <= ?').run(key, now)
       return undefined
     }
     return JSON.parse(row.value) as unknown
@@ -64,6 +65,23 @@ export class SQLiteStore implements IStateStore {
     )
     const result = stmt.run(JSON.stringify(value), key, JSON.stringify(expected))
     return result.changes === 1
+  }
+
+  async commitSession(
+    checks: Parameters<IAtomicSessionStore['commitSession']>[0],
+    writes: Parameters<IAtomicSessionStore['commitSession']>[1],
+  ): Promise<boolean> {
+    const read = this.db.prepare('SELECT value FROM kv WHERE key = ? AND (expires IS NULL OR expires > ?)')
+    const write = this.db.prepare('INSERT OR REPLACE INTO kv (key, value, expires) VALUES (?, ?, NULL)')
+    return this.db.transaction(() => {
+      const now = Date.now()
+      for (const { key, expected } of checks) {
+        const row = read.get(key, now) as { value: string } | undefined
+        if (row?.value !== JSON.stringify(expected)) return false
+      }
+      for (const { key, value } of writes) write.run(key, JSON.stringify(value))
+      return true
+    }).immediate()
   }
 
   async delete(key: string): Promise<void> {

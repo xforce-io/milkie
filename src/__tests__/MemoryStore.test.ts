@@ -49,4 +49,10 @@ describe('MemoryStore', () => {
     const got = await store.list('p:')
     expect(got.map(e => e.key)).toEqual(['p:live'])
   })
+
+  it('only one compare-and-set can claim a missing key', async () => {
+    const results = await Promise.all(['first', 'second'].map(value => store.compareAndSet('k', undefined, value)))
+    expect(results).toEqual([true, false])
+    expect(await store.get('k')).toBe('first')
+  })
 })
