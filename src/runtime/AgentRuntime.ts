@@ -1990,6 +1990,9 @@ export class AgentRuntime {
   }
 }
 
+// Keep the original class declaration for constructor identity, name, and stack frames.
+export { AgentRuntime as AgentRunExecutor }
+
 function contextBudgetErrorEnvelope(error: ContextBudgetError): ContextBudgetErrorEnvelope {
   return {
     code:      error.code,

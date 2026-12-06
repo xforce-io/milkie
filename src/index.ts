@@ -1,7 +1,7 @@
 // Core framework entry point
 
 export { Milkie } from './runtime/Milkie.js'
-export { AgentRuntime } from './runtime/AgentRuntime.js'
+export { AgentRunExecutor, AgentRuntime } from './runtime/AgentRuntime.js'
 export { AgentFactory } from './runtime/AgentFactory.js'
 export {
   DefaultIOPort,
