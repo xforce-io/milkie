@@ -67,8 +67,13 @@
 | SDK | `complete` | [02-model-connection](02-model-connection.md) |
 | SDK | `invoke` | [03-run-control](03-run-control.md) |
 | SDK | `resume` | [04-interrupt-resume](04-interrupt-resume.md) |
+| SDK | `resumeContext` | [04-interrupt-resume](04-interrupt-resume.md) |
 | SDK | `interrupt` | [04-interrupt-resume](04-interrupt-resume.md) |
+| SDK | `interruptRun` | [04-interrupt-resume](04-interrupt-resume.md) |
+| SDK | `requestInterrupt` | [04-interrupt-resume](04-interrupt-resume.md) |
 | SDK | `getContextState` | [04-interrupt-resume](04-interrupt-resume.md) |
+| SDK | `migrateSessions` | [14-persistence](14-persistence.md) |
+| SDK | `reconcileSession` | [14-persistence](14-persistence.md) |
 | SDK | `replay` | [11-replay](11-replay.md) |
 | SDK | `exportSession` | [09-session-portability](09-session-portability.md) |
 | SDK | `importSession` | [09-session-portability](09-session-portability.md) |
@@ -88,6 +93,9 @@
 | CLI | `agent run <agentId>` | [03-run-control](03-run-control.md) |
 | CLI | `agent resume <contextId>` | [04-interrupt-resume](04-interrupt-resume.md) |
 | CLI | `agent interrupt <contextId>` | [04-interrupt-resume](04-interrupt-resume.md) |
+| CLI | `agent state <contextId>` | [04-interrupt-resume](04-interrupt-resume.md) |
+| CLI | `agent migrate-sessions` | [14-persistence](14-persistence.md) |
+| CLI | `agent reconcile <contextId>` | [14-persistence](14-persistence.md) |
 | CLI | `trace inspect <runId>` | [10-trace-inspection](10-trace-inspection.md) |
 | CLI | `trace summary <runId>` | [10-trace-inspection](10-trace-inspection.md) |
 | CLI | `trace render-html` | [10-trace-inspection](10-trace-inspection.md) |
@@ -140,3 +148,5 @@
 运行 `python3 .agents/skills/verify-milkie/scripts/check_map.py` 可检查索引、相对文件引用及主 SDK/CLI/HTTP 入口遗漏；它不验证产品行为，也不覆盖动态注册扩展或全部低层 SDK 导出。
 
 #259–#261 的设计与验收对应关系见[本次验收入口](../references/issues-259-261.md)。首版核验保留历史结果，不改写成新版本证明。
+
+#285 的十项验收映射见[会话单写者技术设计 §8](../../../../docs/design/285-native-session-single-writer/technical.md#8-测试与验证)；各主功能文件中的同编号行列出所需入口和可观察结果。
