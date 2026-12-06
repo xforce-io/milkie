@@ -154,6 +154,21 @@ describe('JsonlEventStore', () => {
     expect(await store.readByRunId('nonexistent')).toEqual([])
   })
 
+  it('deduplicates retries by run and event ID while preserving complete lines', async () => {
+    const store = new JsonlEventStore(dir)
+    const other = new JsonlEventStore(dir)
+    const event = makeEvent({ id: 'same', runId: 'run-a', payload: { x: 1, y: ['v'] } })
+    const retry = { ...event, payload: { y: ['v'], x: 1 } }
+    expect((await Promise.all([store.appendIfAbsent(event), other.appendIfAbsent(retry)])).sort()).toEqual([false, true])
+    await expect(store.appendIfAbsent({ ...event, payload: { x: 2 } })).rejects.toMatchObject({ code: 'SESSION_EVENT_CONFLICT' })
+
+    await fs.appendFile(path.join(dir, 'run-a.jsonl'), '{"id":"torn')
+    expect(await store.readByRunId('run-a')).toEqual([event])
+    const next = makeEvent({ id: 'next', runId: 'run-a' })
+    await other.append(next)
+    expect(await store.readByRunId('run-a')).toEqual([event, next])
+  })
+
   it('creates baseDir lazily', async () => {
     const nested = path.join(dir, 'a', 'b', 'c')
     const store = new JsonlEventStore(nested)

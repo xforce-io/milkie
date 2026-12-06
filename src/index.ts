@@ -68,8 +68,8 @@ export { MemoryTraceObjectStore, FileTraceObjectStore } from './trace/TraceObjec
 export { contextAt, contextBefore, getRegionAt, getRegionBefore } from './trace/RegionContextView.js'
 export type { ITraceObjectStore, ICrashSafeTraceObjectStore } from './trace/TraceObjectStore.js'
 export { isCrashSafeTraceObjectStore } from './trace/TraceObjectStore.js'
-export type { IEventStore, ICrashSafeEventStore } from './trace/EventStore.js'
-export { isCrashSafeEventStore } from './trace/EventStore.js'
+export type { IEventStore, ICrashSafeEventStore, IIdempotentEventStore } from './trace/EventStore.js'
+export { isCrashSafeEventStore, isIdempotentEventStore } from './trace/EventStore.js'
 export type { RegionContentRef, ContextFoldMode } from './trace/RegionContextView.js'
 
 // #227 / s-017: immutable task outcome finalization

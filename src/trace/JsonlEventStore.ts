@@ -1,7 +1,8 @@
-import { promises as fs } from 'fs'
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, promises as fs, readFileSync, readSync } from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
-import type { ICrashSafeEventStore } from './EventStore.js'
+import type { ICrashSafeEventStore, IIdempotentEventStore } from './EventStore.js'
+import { isNewEvent } from './eventIdentity.js'
 import type { Event } from './types.js'
 import {
   fsyncDirectory,
@@ -16,7 +17,7 @@ import {
  * Directory is created lazily on first write with durable parent fsync
  * (#227 crash-safe evidence). confirmRunDurable always fsyncs base parent.
  */
-export class JsonlEventStore implements ICrashSafeEventStore {
+export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventStore {
   readonly durability = 'crash-safe' as const
   private dirEnsured = false
 
@@ -33,18 +34,67 @@ export class JsonlEventStore implements ICrashSafeEventStore {
   }
 
   async append(event: Event): Promise<void> {
+    await this.appendLocked(event, false)
+  }
+
+  async appendIfAbsent(event: Event): Promise<boolean> {
+    return this.appendLocked(event, true)
+  }
+
+  private async appendLocked(event: Event, deduplicate: boolean): Promise<boolean> {
+    const line = JSON.stringify(event) + '\n'
     await this.ensureDir()
-    await fs.appendFile(this.fileFor(event.runId), JSON.stringify(event) + '\n', 'utf-8')
+    const { default: Database } = await import('better-sqlite3')
+    const file = this.fileFor(event.runId)
+    // The SQLite transaction is only the cross-process lock. The JSONL file
+    // remains the source of truth, including after a process is killed.
+    const lock = new Database(`${file}.lock.sqlite`)
+    try {
+      return lock.transaction(() => {
+        const fd = openSync(file, 'a+')
+        try {
+          this.trimIncompleteTail(fd)
+          if (deduplicate && !isNewEvent(this.parseEvents(readFileSync(fd, 'utf8')), event)) return false
+          appendFileSync(fd, line, 'utf8')
+          return true
+        } finally {
+          closeSync(fd)
+        }
+      }).immediate()
+    } finally {
+      lock.close()
+    }
+  }
+
+  private trimIncompleteTail(fd: number): void {
+    const size = fstatSync(fd).size
+    if (size === 0) return
+    const buf = Buffer.allocUnsafe(Math.min(4096, size))
+    for (let end = size; end > 0;) {
+      const start = Math.max(0, end - buf.length)
+      const read = readSync(fd, buf, 0, end - start, start)
+      if (read !== end - start) throw new Error('Incomplete read of locked run log')
+      const newline = buf.subarray(0, read).lastIndexOf(0x0a)
+      if (newline !== -1) {
+        const committed = start + newline + 1
+        if (committed !== size) ftruncateSync(fd, committed)
+        return
+      }
+      end = start
+    }
+    ftruncateSync(fd, 0)
+  }
+
+  private parseEvents(content: string): Event[] {
+    return content.slice(0, content.lastIndexOf('\n') + 1).split('\n')
+      .filter(line => line.trim().length > 0)
+      .map(line => JSON.parse(line) as Event)
   }
 
   async readByRunId(runId: string): Promise<Event[]> {
     try {
       const content = await fs.readFile(this.fileFor(runId), 'utf-8')
-      return content
-        .trim()
-        .split('\n')
-        .filter(line => line.length > 0)
-        .map(line => JSON.parse(line) as Event)
+      return this.parseEvents(content)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw err

@@ -30,6 +30,16 @@ export interface IEventStore {
   readRange(runId: string, fromIndex: number, count?: number): Promise<Event[]>
 }
 
+/** Optional atomic append capability. An equal (runId, eventId, content) is a
+ * no-op; a different payload for the same identity is a conflict. */
+export interface IIdempotentEventStore extends IEventStore {
+  appendIfAbsent(event: Event): Promise<boolean>
+}
+
+export function isIdempotentEventStore(store: IEventStore): store is IIdempotentEventStore {
+  return typeof (store as Partial<IIdempotentEventStore>).appendIfAbsent === 'function'
+}
+
 /**
  * Optional crash-safe durability capability for evidence used by
  * task outcome finalization (#227 / s-017). Memory stores do not implement this.
