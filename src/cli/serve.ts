@@ -1,6 +1,6 @@
 import { completedPayload } from '../runtime/resultEnvelope.js'
 import http, { type IncomingMessage, type ServerResponse, type Server } from 'http'
-import { Milkie, SessionImportConflictError } from '../runtime/Milkie.js'
+import { Milkie } from '../runtime/Milkie.js'
 import { BroadcastingEventStore } from '../trace/BroadcastingEventStore.js'
 import { MemoryStore } from '../store/MemoryStore.js'
 import { MemoryEventStore } from '../trace/MemoryEventStore.js'
@@ -23,7 +23,7 @@ import { getLogger, type ServiceLogger } from '../logging/logger.js'
  * Endpoints (see docs/design/86-milkie-serve.md):
  *   GET  /health                              → { ok: true }
  *   POST /chat   { contextId, goal?, input }  → text/event-stream (D2)
- *   POST /interrupt { contextId }             → { signaled: true }
+ *   POST /interrupt { contextId, runId?, operationId? } → { signaled: boolean }
  *   POST /resume { contextId, input? }        → text/event-stream
  *   POST /llm { system?, messages, stream? }  → JSON (or SSE when stream) (#124)
  *   POST /session/export { contextId }        → PortableSession JSON (#124)
@@ -35,7 +35,7 @@ import { getLogger, type ServiceLogger } from '../logging/logger.js'
 export interface ServeOptions {
   milkie:      Milkie
   agentId:     string
-  /** The Milkie's eventStore, wrapped so persistent events fan out by contextId. */
+  /** The Milkie's eventStore, wrapped for per-run live subscriptions. */
   broadcaster: BroadcastingEventStore
   /** #79：服务日志 logger；缺省用进程级 getLogger()。测试注入内存 sink。 */
   logger?:     ServiceLogger
@@ -92,30 +92,29 @@ export function createServeServer(opts: ServeOptions): Server {
   async function streamTurn(
     res: ServerResponse,
     contextId: string,
-    run: (onModelEvent: (e: ModelEvent) => void) => Promise<AgentResult>,
+    run: (observer: { onModelEvent: (e: ModelEvent) => void; onRunAdmitted: (runId: string) => void }) => Promise<AgentResult>,
   ): Promise<void> {
+    let unsubscribe: (() => void) | undefined
+    let closed = res.destroyed
+    res.once('close', () => { closed = true; unsubscribe?.() })
+    res.on('error', () => { /* client disconnect does not cancel the run */ })
     res.writeHead(200, {
       'content-type':  'text/event-stream',
       'cache-control': 'no-cache',
       'connection':    'keep-alive',
     })
-    // #140: the run's id, so alfred can locate the recorded trace
-    // (`<dataDir>/runs/<runId>.jsonl`). Success reads it from the AgentResult;
-    // a failed run has no result, so capture it from the first broadcast event
-    // (the top-level run's `agent.run.started` fires before any sub-agent).
+    if (!closed) res.flushHeaders()
     let capturedRunId: string | undefined
-    const unsub = broadcaster.subscribe(contextId, ev => {
-      capturedRunId ??= ev.runId
-      if (STREAM_EVENT_WHITELIST.has(ev.type)) writeSSE(res, ev.type, ev.payload)
-    })
-    // If the client disconnects mid-run, release the subscription immediately
-    // (the run keeps going — a later /resume can continue it) and swallow any
-    // late write errors on the dead socket so they can't crash the process.
-    res.on('close', unsub)
-    res.on('error', () => { /* client-side disconnect; writes are guarded by writeSSE */ })
     try {
-      const result = await run(e => {
-        if (e.type === 'message_delta') writeSSE(res, 'message_delta', e.data)
+      const result = await run({
+        onModelEvent: e => { if (e.type === 'message_delta') writeSSE(res, 'message_delta', e.data) },
+        onRunAdmitted: runId => {
+          capturedRunId = runId
+          if (closed || res.destroyed) return
+          unsubscribe = broadcaster.subscribeRun(runId, ev => {
+            if (STREAM_EVENT_WHITELIST.has(ev.type)) writeSSE(res, ev.type, ev.payload)
+          })
+        },
       })
       if (result.status === 'error') {
         const message = result.error?.message ?? result.output
@@ -141,11 +140,12 @@ export function createServeServer(opts: ServeOptions): Server {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+      const code = (err as { code?: string } | null)?.code
       log.error({ contextId, runId: capturedRunId, err }, 'agent run failed')
-      writeSSE(res, 'error', { message })
-      writeSSE(res, 'agent.run.completed', { status: 'error', output: '', error: message, runId: capturedRunId })
+      writeSSE(res, 'error', { message, code })
+      writeSSE(res, 'agent.run.completed', { status: 'error', output: '', error: message, code, runId: capturedRunId })
     } finally {
-      unsub()
+      unsubscribe?.()
       if (!res.writableEnded && !res.destroyed) res.end()
     }
   }
@@ -153,23 +153,27 @@ export function createServeServer(opts: ServeOptions): Server {
   async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const { contextId, goal, input } = JSON.parse(await readBody(req)) as { contextId?: string; goal?: string; input?: string }
     if (!contextId) return sendJson(res, 400, { error: 'contextId is required' })
-    await streamTurn(res, contextId, onModelEvent =>
-      milkie.invoke({ agentId, goal: goal ?? input ?? '', input: input ?? '', contextId, onModelEvent }),
+    await streamTurn(res, contextId, ({ onModelEvent, onRunAdmitted }) =>
+      milkie.invoke({ agentId, goal: goal ?? input ?? '', input: input ?? '', contextId, onModelEvent }, { onRunAdmitted }),
     )
   }
 
   async function handleInterrupt(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const { contextId } = JSON.parse(await readBody(req)) as { contextId?: string }
+    const { contextId, runId, operationId } = JSON.parse(await readBody(req)) as { contextId?: string; runId?: string; operationId?: string }
     if (!contextId) return sendJson(res, 400, { error: 'contextId is required' })
-    await milkie.interrupt(contextId)
-    sendJson(res, 200, { contextId, signaled: true })
+    if ((runId !== undefined && (typeof runId !== 'string' || !runId)) ||
+        (operationId !== undefined && (typeof operationId !== 'string' || !operationId || !runId))) {
+      return sendJson(res, 400, { error: 'An operationId requires a runId; both must be nonempty strings' })
+    }
+    const result = runId ? await milkie.interruptRun(contextId, runId, { operationId }) : await milkie.requestInterrupt(contextId)
+    sendJson(res, 200, { contextId, signaled: result === 'signaled' })
   }
 
   async function handleResume(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const { contextId, input } = JSON.parse(await readBody(req)) as { contextId?: string; input?: string }
     if (!contextId) return sendJson(res, 400, { error: 'contextId is required' })
-    await streamTurn(res, contextId, onModelEvent =>
-      milkie.resume(`context:${contextId}:checkpoint:latest`, agentId, 'continue', input ?? 'continue', { onModelEvent }),
+    await streamTurn(res, contextId, observer =>
+      milkie.resumeContext(contextId, { agentId, goal: 'continue', input: input ?? 'continue', ...observer }),
     )
   }
 
@@ -297,10 +301,10 @@ export function createServeServer(opts: ServeOptions): Server {
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      if (err instanceof SessionImportConflictError) {
-        return sendJson(res, 409, { error: message })
-      }
-      sendJson(res, /schemaVersion/.test(message) ? 400 : 500, { error: message })
+      const code = (err as { code?: string } | null)?.code
+      const status = code === 'CONTEXT_BUSY' || code === 'SESSION_IMPORT_CONFLICT' ? 409
+        : code === 'INVALID_PORTABLE_SESSION' ? 400 : 500
+      sendJson(res, status, { error: message, code })
     }
   }
 
@@ -335,7 +339,9 @@ export function createServeServer(opts: ServeOptions): Server {
         if (req.method === 'POST' && route === '/session/import') return await handleSessionImport(req, res)
         sendJson(res, 404, { error: `no route ${req.method} ${route}` })
       } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+        if (res.destroyed || res.writableEnded) return
+        const code = (err as { code?: string } | null)?.code
+        sendJson(res, code === 'INTERRUPT_TARGET_INCOMPLETE' ? 400 : 500, { error: err instanceof Error ? err.message : String(err), code })
       }
     })()
   })
@@ -392,7 +398,7 @@ export function runServeServer(server: Server, opts: { port: number; host?: stri
  * SQLite stateStore + Jsonl eventStore under `data-dir`, so a restarted sidecar
  * recovers a context from its event-sourced checkpoint (#73). The two stores are
  * coupled on purpose: recovery needs both the checkpoint events (eventStore) and
- * the `checkpoint-run:latest` pointer (stateStore), so they persist together.
+ * the published checkpoint reference (stateStore), so they persist together.
  */
 export async function buildServeStores(opts: { stateStore?: 'memory' | 'sqlite'; dataDir?: string }): Promise<{ stateStore: IStateStore; eventStore: IEventStore }> {
   const kind = opts.stateStore ?? 'memory'
@@ -404,7 +410,6 @@ export async function buildServeStores(opts: { stateStore?: 'memory' | 'sqlite';
     const stateStore = new SQLiteStore({ path: path.join(opts.dataDir, 'state.sqlite') })
     await stateStore.init()
     const eventStore = new JsonlEventStore(path.join(opts.dataDir, 'runs'))
-    await eventStore.reconcileAbandonedRuns()
     return { stateStore, eventStore }
   }
   // Fail fast: an unknown backend (typo, or unsupported like redis) must NOT
