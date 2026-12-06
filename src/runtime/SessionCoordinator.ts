@@ -161,7 +161,7 @@ export class SessionCoordinator {
       contextId, operationId: randomUUID(), kind: options.kind, runId: options.runId,
       owner: { ...OWNER }, phase: 'active', startedAt: now, heartbeatAt: now,
       ...(options.reusableRunId ? { reusableRunId: true } : {}),
-      ...(options.parent ? { parent: options.parent } : {}),
+      ...(options.parent ? { parent: { contextId: options.parent.contextId, operationId: options.parent.operationId } } : {}),
       ...(options.traced ? { startedEventId: randomUUID(), terminalEventId: randomUUID() } : {}),
     }
     return this.update(contextId, async current => {
@@ -258,7 +258,9 @@ export class SessionCoordinator {
       const op = this.owned(current, target)
       if (!op) return { result: null }
       if (audit) return { result: { audit, operation: op } }
-      const prepared: RecoveryAudit = { ...target, runId: op.runId, actor, reason, requestedAt: Date.now() }
+      const prepared: RecoveryAudit = {
+        contextId: target.contextId, operationId: target.operationId, runId: op.runId, actor, reason, requestedAt: Date.now(),
+      }
       const operation: SessionOperation = { ...op, phase: 'reconciling' }
       return {
         next: { latest: current?.latest, operation },

@@ -70,4 +70,21 @@ describe('SessionCoordinator', () => {
     expect(await interrupt).toBe('no_active_run')
     expect(await session.shouldInterrupt(second.operation)).toBe(false)
   })
+
+  it('records only the recovery evidence and cannot replay a release against the next run', async () => {
+    const session = new SessionCoordinator(new MemoryStore(), async () => false)
+    const { operation } = await session.acquire('ctx', { kind: 'run', runId: 'old' })
+    const prepared = await session.beginRecovery(operation, 'operator', 'test process stopped')
+    expect(prepared?.audit).toEqual({
+      contextId: 'ctx', operationId: operation.operationId, runId: 'old',
+      actor: 'operator', reason: 'test process stopped', requestedAt: expect.any(Number),
+    })
+    expect(await session.completeRecovery(operation, 'not_recorded')).toBe(true)
+    const next = await session.acquire('ctx', { kind: 'run', runId: 'new' })
+    expect(await session.beginRecovery(operation, 'other', 'retry')).toEqual({
+      audit: { ...prepared?.audit, terminal: 'not_recorded', completedAt: expect.any(Number) },
+    })
+    expect(await session.completeRecovery(operation, 'not_recorded')).toBe(true)
+    expect((await session.read('ctx'))?.operation).toEqual(next.operation)
+  })
 })
