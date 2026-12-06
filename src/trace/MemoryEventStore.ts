@@ -50,6 +50,10 @@ export class MemoryEventStore implements IIdempotentEventStore, IManagedRunEvent
     return [...(this.events.get(runId) ?? [])]
   }
 
+  async listRunIds(): Promise<string[]> {
+    return [...this.events.keys()]
+  }
+
   async readRange(runId: string, fromIndex: number, count?: number): Promise<Event[]> {
     const all = this.events.get(runId) ?? []
     return count !== undefined

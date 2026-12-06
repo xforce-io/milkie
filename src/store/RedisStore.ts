@@ -34,6 +34,8 @@ export interface RedisStoreOptions {
 
 export class RedisStore implements IAtomicSessionStore {
   private client: import('ioredis').Redis | null = null
+  private sessionClient?: import('ioredis').Redis
+  private sessionConnecting?: Promise<void>
   private readonly options: RedisStoreOptions
 
   constructor(options: RedisStoreOptions = {}) {
@@ -104,6 +106,17 @@ export class RedisStore implements IAtomicSessionStore {
     writes: Parameters<IAtomicSessionStore['commitSession']>[1],
   ): Promise<boolean> {
     if (!this.client) throw new Error('RedisStore is not initialized')
+    if (!this.sessionClient) {
+      // Retrying an unacknowledged CAS can turn a successful commit into an
+      // apparent comparison failure. Bound the wait and let the coordinator
+      // read back the mutation identity on the ordinary connection instead.
+      this.sessionClient = this.client.duplicate({
+        lazyConnect: true, autoResendUnfulfilledCommands: false, enableOfflineQueue: false, commandTimeout: 5_000,
+      })
+      this.sessionClient.on('error', () => undefined)
+      this.sessionConnecting = this.sessionClient.connect().finally(() => { this.sessionConnecting = undefined })
+    }
+    await this.sessionConnecting
     const keys = [...checks.map(({ key }) => key), ...writes.map(({ key }) => key)]
     const expected = checks.flatMap(({ expected }) => expected === undefined ? ['0', ''] : ['1', JSON.stringify(expected)])
     const values = writes.map(({ value }) => {
@@ -111,7 +124,7 @@ export class RedisStore implements IAtomicSessionStore {
       if (serialized === undefined) throw new TypeError('Session writes require JSON values')
       return serialized
     })
-    return await this.client.eval(COMMIT_SESSION, keys.length, ...keys, checks.length, ...expected, ...values) === 1
+    return await this.sessionClient.eval(COMMIT_SESSION, keys.length, ...keys, checks.length, ...expected, ...values) === 1
   }
 
   async delete(key: string): Promise<void> {
@@ -152,6 +165,8 @@ export class RedisStore implements IAtomicSessionStore {
 
   async disconnect(): Promise<void> {
     if (!this.client) return
+    this.sessionClient?.disconnect()
+    this.sessionClient = undefined
     this.client.disconnect()
     this.client = null
   }

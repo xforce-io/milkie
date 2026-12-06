@@ -26,6 +26,8 @@ export interface AgentSpawnOptions {
   control?: RunControlOptions
   /** #237: parent run control inheritance. */
   parentRunControl?: RunControl
+  /** @internal: native child execution already admitted before its trace starts. */
+  sessionRun?: import('./SessionRun.js').SessionRun
 }
 
 // Forward declaration to avoid circular import — resolved at runtime

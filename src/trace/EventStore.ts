@@ -28,6 +28,8 @@ export interface IEventStore {
    * `fromIndex` is inclusive; if `count` is omitted, returns to end.
    */
   readRange(runId: string, fromIndex: number, count?: number): Promise<Event[]>
+  /** Optional enumeration for offline migration and new-domain preflight. */
+  listRunIds?(): Promise<string[]>
 }
 
 /** Optional atomic append capability. An equal (runId, eventId, content) is a

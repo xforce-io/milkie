@@ -8,6 +8,7 @@ import {
 } from '../runtime/IOPort.js'
 import type { IEventStore } from './EventStore.js'
 import { isCrashSafeEventStore, isManagedRunEventStore } from './EventStore.js'
+import { isNewEvent } from './eventIdentity.js'
 import type {
   AgentRunCompletedEvent,
   LlmRequestedPayload,
@@ -172,13 +173,23 @@ export class RecordingIOPort implements IIOPort {
       timestamp: this.inner.now(),
       payload,
     }
-    if (this.managedEvents && isManagedRunEventStore(this.store)) {
-      const result = await this.store.appendManagedTerminal(terminal, this.managedEvents.startedEventId, { live: true })
-      if (result === 'no_started') throw new Error('Cannot confirm managed run terminal without its start event')
-    } else {
+    if (!this.managedEvents) {
       await this.store.append(terminal)
+      return
     }
-    if (this.managedEvents && isCrashSafeEventStore(this.store)) await this.store.confirmRunDurable(this.runId)
+    const managed = this.managedEvents
+    const append = async () => {
+      if (!isManagedRunEventStore(this.store)) return this.store.append(terminal)
+      const result = await this.store.appendManagedTerminal(terminal, managed.startedEventId, { live: true })
+      if (result === 'no_started') throw new Error('Cannot confirm managed run terminal without its start event')
+    }
+    let failed: unknown
+    try { await append() } catch (err) { failed = err }
+    const events = await this.store.readByRunId(this.runId)
+    if (!events.some(event => event.id === managed.startedEventId && event.type === 'agent.run.started') || isNewEvent(events, terminal)) {
+      throw failed ?? new Error('Cannot confirm the managed run terminal')
+    }
+    if (isCrashSafeEventStore(this.store)) await this.store.confirmRunDurable(this.runId)
   }
 
   async invokeLLM(request: ModelRequest, options?: LLMInvocationOptions): Promise<ModelResponse> {

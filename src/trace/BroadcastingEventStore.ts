@@ -28,9 +28,11 @@ export class BroadcastingEventStore implements IEventStore {
   private readonly crashSafeInner: ICrashSafeEventStore | null
   readonly appendIfAbsent?: IIdempotentEventStore['appendIfAbsent']
   readonly appendManagedTerminal?: IManagedRunEventStore['appendManagedTerminal']
+  readonly listRunIds?: NonNullable<IEventStore['listRunIds']>
 
   constructor(private readonly inner: IEventStore) {
     this.crashSafeInner = isCrashSafeEventStore(inner) ? inner : null
+    this.listRunIds = inner.listRunIds?.bind(inner)
     // Preparation and recovery writes are not live execution progress.
     if (isIdempotentEventStore(inner)) this.appendIfAbsent = inner.appendIfAbsent.bind(inner)
     if (isManagedRunEventStore(inner)) {

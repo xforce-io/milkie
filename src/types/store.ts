@@ -85,6 +85,8 @@ export interface ChildAgentRecord extends Omit<import('../trace/types.js').Agent
   agentId:       string
   runId?:        string
   contextId?:    string
+  operationId?:  string
+  parentOperationId?: string
   checkpointId?: string
   status:        'running' | 'success' | 'error' | 'interrupted'
 }

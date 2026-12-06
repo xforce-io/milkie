@@ -1,6 +1,5 @@
 import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, promises as fs, readFileSync, readSync } from 'fs'
 import path from 'path'
-import { randomUUID } from 'crypto'
 import type { ICrashSafeEventStore, IIdempotentEventStore, IManagedRunEventStore, TerminalAppendResult } from './EventStore.js'
 import { isNewEvent, managedTerminalStatus } from './eventIdentity.js'
 import type { Event } from './types.js'
@@ -147,45 +146,13 @@ export class JsonlEventStore implements ICrashSafeEventStore, IIdempotentEventSt
     })
   }
 
-  async reconcileAbandonedRuns(): Promise<number> {
-    await this.ensureDir()
-    const files = await fs.readdir(this.baseDir)
-    let reconciled = 0
-
-    for (const file of files.filter(name => name.endsWith('.jsonl'))) {
-      const runId = file.slice(0, -'.jsonl'.length)
-      let events: Event[]
-      try {
-        events = await this.readByRunId(runId)
-      } catch {
-        continue
-      }
-      const started = events.find(event => event.type === 'agent.run.started')
-      const completed = events.some(event => event.type === 'agent.run.completed')
-      const parentId = started && typeof started.payload === 'object' && started.payload !== null
-        ? (started.payload as { parentId?: unknown }).parentId
-        : undefined
-      if (!started || completed || parentId) continue
-
-      await this.append({
-        id:        randomUUID(),
-        runId,
-        type:      'agent.run.completed',
-        actor:     'runtime',
-        timestamp: Date.now(),
-        payload: {
-          status: 'interrupted',
-          error: {
-            code:      'RUN_ABANDONED',
-            message:   'Run was abandoned before the service restarted.',
-            phase:     'recovery',
-            retryable: true,
-          },
-        },
-      })
-      reconciled++
+  async listRunIds(): Promise<string[]> {
+    try {
+      return (await fs.readdir(this.baseDir)).filter(name => name.endsWith('.jsonl')).map(name => name.slice(0, -6))
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw err
     }
-
-    return reconciled
   }
+
 }
