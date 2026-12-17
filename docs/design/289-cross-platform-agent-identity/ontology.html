@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跨平台 Agent · Milkie #289</title>
+<style>
+:root{--ink:#142c38;--muted:#47606c;--teal:#00675c;--line:#cddbd9;--paper:#f5f8f7}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.7 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(1060px,92%);margin:3rem auto}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(1.8rem,5vw,3rem);line-height:1.3;margin:.35rem 0}
+h2{font-size:1.4rem;margin:2rem 0 .75rem}h3{font-size:1.1rem}
+small,nav,footer{font-size:.9rem;color:var(--muted)}
+a{color:var(--teal);text-underline-offset:.25em}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1.5rem;border-block:1px solid var(--line);padding:.8rem 0;margin-top:1.5rem}
+section,article{scroll-margin-top:1rem}
+.map,article{border:1px solid var(--line);border-radius:12px;background:white;padding:1.35rem}
+.agent{background:var(--ink);color:white;border-radius:8px;text-align:center;padding:.8rem}
+.agent b{display:block;font-size:1.25rem}
+.grid{display:grid;gap:1rem;grid-template-columns:1fr 1fr}
+.box{border:1px solid var(--line);padding:.85rem 1rem;border-radius:8px}
+.box b,article span{color:var(--teal)}
+.arrow{color:var(--teal);text-align:center;padding:.3rem}
+.note{background:#e7f4ee;padding:.65rem 1rem;border-radius:6px;margin-top:1rem}
+article span{font-size:.85rem;font-weight:700}
+ol{padding-left:1.5rem;margin:.75rem 0}
+li{padding-left:.25rem;margin:.4rem 0}
+li::marker{color:var(--teal);font-weight:700}
+aside{border-left:3px solid #af6729;padding:.4rem .7rem;background:#fff5e7;color:#6d4019;font-size:.93rem}
+footer{margin-top:1.5rem}
+@media(max-width:700px){main{margin:1.4rem auto}.grid{grid-template-columns:1fr}.map,article{padding:1rem}}
+@media print{body{background:white}main{margin:0;width:100%}nav{display:none}article,.map{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<small>MILKIE　/　#289　/　L1 v1 草案</small>
+<h1>换一台机器，谁来继续仿真？</h1>
+<p>在服务器上找回 A，原目标仍由 A 承担。复制出 B 时，B 只获得选定的经验，原目标仍留在 A。</p>
+<nav aria-label="章节"><a href="#objects">对象关系</a><a href="#flows">工作路径</a><a href="#s1">升级</a><a href="#s2">跨平台接续</a><a href="#s3">并行</a><a href="#s4">复制</a></nav>
+</header>
+<section id="objects">
+<h2>同一个 Agent，两次执行</h2>
+<div class="map">
+<div class="agent"><b>能源算法专家 A</b>主体标识 agent_001　·　当前定义 energy-expert@v12</div>
+<div class="arrow">↓　承担目标并保留已保存的结论</div>
+<div class="box"><b>目标 G　估算基荷降低 10% 后的值</b><p>已保存的依据为 42 kW。目标从待完成变为已完成，两次 Run 都能从 A 查到。</p></div>
+<div class="arrow">↓　通过不同会话接续工作</div>
+<div class="grid">
+<div class="box"><b>本地会话　/　Run 1</b><p>原生 Harness · 模型甲 · v12</p><p>分析并保存 42 kW，登记 G 后退出。草稿留在本地会话。</p></div>
+<div class="box"><b>服务器新会话　/　Run 2</b><p>Codex · 模型乙 · v12</p><p>选取 G 与结论，算出 37.8 kW。宿主核实后确认 G 完成。</p></div>
+</div>
+<p class="note">每个 Run 保留当时的定义版本、Harness、模型来源和结果。授权访问同一份主体状态即可接续，无需迁移原生会话。</p>
+</div>
+</section>
+<section id="flows">
+<h2>开发者通过 SDK 操作的四条路径</h2>
+<div class="grid">
+<article id="s1"><span>S1　/　R1、R2</span><h3>同一份定义，分别升级</h3>
+<ol><li>从 v12 创建 A 和 B，取得不同标识。</li><li>仅升级 A，等待 v13 可用并确认变更。</li><li>重启找回两者。A 为 v13，B 仍为 v12。</li></ol>
+<aside>缺少 v13 时保留原版本。已有会话下次采用哪一版仍待评审。</aside></article>
+<article id="s2"><span>S2　/　R2–R4</span><h3>本地关机后，服务器继续</h3>
+<ol><li>A 保存结论与待办，确认可读后退出。</li><li>服务器按原标识找回 A，选原目标，在新会话等待仿真结果。</li><li>确认结果，按 A 查两次 Run 和唯一完成事实。</li></ol>
+<aside>访问失败先检查权限与连接。结果未知时保留待办，查原 Run，不自动重放。</aside></article>
+<article id="s3"><span>S3　/　R3</span><h3>两个项目，各自保留草稿</h3>
+<ol><li>A 并行开启甲、乙两个会话。</li><li>各自选取一条可共享的结论保存，等待两次确认。</li><li>关闭会话后，两条结论可分别回查来源，局部草稿互不可见。</li></ol>
+<aside>同一条结论被并发修改时，后提交方先重读，再决定是否修改。</aside></article>
+<article id="s4"><span>S4　/　R5</span><h3>复制一份经验，独立工作</h3>
+<ol><li>选择 A 允许复制的经验，创建 B。</li><li>取得 B 的新标识和来源 A，核对复制时的经验。</li><li>双方各自更新和执行。历史分开，A 保留原有待办。</li></ol>
+<aside>无权复制时不产生可用副本。来源关系不授予读取 A 私有内容的权限。</aside></article>
+</div>
+</section>
+<footer>各场景独立。S1 的 B 由定义新建，S4 的 B 从 A 复制。完整验收见同目录 <a href="product.md">product.md §8</a>。</footer>
+</main>
+</body>
+</html>
